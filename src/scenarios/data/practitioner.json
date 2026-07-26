@@ -1,0 +1,652 @@
+[
+  {
+    "id": "search-and-filtering",
+    "title": "Search & Filtering",
+    "domain": "Search & Discovery",
+    "difficulty": "practitioner",
+    "description": "A player is designing the search and filtering experience for a mid-sized e-commerce catalog. Users need to find products quickly across typo-prone queries, faceted filters, and promoted content, while the system must stay fast, accurate, and safe from abuse.",
+    "requiredConcepts": ["debouncing & request cancellation", "faceted search state management", "search relevance & fuzzy matching", "input sanitization", "accessible live regions"],
+    "learningGoals": [
+      "Design a search flow that tolerates typos and empty results without dead-ending the user",
+      "Manage filter/search state so it survives navigation, sharing, and back-button use",
+      "Prevent stale network responses from corrupting the UI under fast typing",
+      "Sanitize and rate-limit search input to prevent injection and abuse",
+      "Ensure search result updates are announced accessibly to screen reader users"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "search-typo-tolerance",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A user searches 'mens runing shoes' (misspelling 'running') and the naive exact-match search engine returns zero results, even though the catalog has thousands of matching products.",
+        "idealResponse": "Implement fuzzy matching (e.g., Levenshtein-distance-based or n-gram/BM25 with edit-distance tolerance) so near-miss queries still surface relevant results, and show a 'Showing results for running shoes' correction banner with an option to search the literal typed term instead.",
+        "whyItMatters": "Search is the primary conversion path for intent-driven users; a single-character typo causing a hard zero-results page is one of the most common silent causes of search abandonment and lost revenue.",
+        "realWorldExample": "Elasticsearch and Algolia both ship built-in typo-tolerance (fuzzy query / typo-tolerance settings) as a default-on feature precisely because exact-match search underperforms fuzzy search on real user query logs."
+      },
+      {
+        "id": "search-zero-results-state",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A filtered search (e.g., 'blue waterproof jacket size XS') legitimately returns zero results because the combination of filters is too narrow.",
+        "idealResponse": "Show a zero-results state that explains which filter is most likely the constraint, offers one-tap removal of the most restrictive facet, and surfaces related or best-selling items instead of a bare 'No results found.'",
+        "whyItMatters": "A dead-end zero-results page with no path forward ends the session; users rarely manually retry facet combinations themselves, so silent zero-result pages quietly suppress otherwise-recoverable demand.",
+        "realWorldExample": "Major e-commerce platforms (e.g., Amazon, eBay) auto-relax filters or show 'results for a broader search' rather than a blank page when strict facet combinations return nothing."
+      },
+      {
+        "id": "filter-state-in-url",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "A user applies five filters, opens a product in a new tab, then hits back, or copies the URL to share with a friend, and expects the exact same filtered view to persist.",
+        "idealResponse": "Encode filter and sort state as URL query parameters (not just client-side memory or sessionStorage), so back/forward navigation, page refresh, and link sharing all reproduce the identical result set deterministically.",
+        "whyItMatters": "Losing filter state on back-navigation forces users to manually redo their entire filter selection, which is a top cause of frustration in list/search-heavy products and breaks shareability for word-of-mouth and support use cases.",
+        "realWorldExample": "This is the standard pattern behind query-param-driven search UIs (e.g., ?category=shoes&color=blue&size=xs&sort=price_asc), which is also what makes search results indexable and bookmarkable."
+      },
+      {
+        "id": "stale-response-race-condition",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "A user types quickly, firing search requests for 'sh', 'sho', 'shoe', 'shoes' in rapid succession; because of network jitter, the response for 'sh' arrives after the response for 'shoes' and overwrites the correct results with stale, irrelevant ones.",
+        "idealResponse": "Debounce keystroke-triggered requests (e.g., 200-300ms) and attach a request sequence number or use AbortController to cancel in-flight requests when a newer query is issued, so only the response matching the latest query is ever rendered.",
+        "whyItMatters": "Without request cancellation or sequence checks, the UI can display results for a query the user no longer has typed, silently showing wrong data with no error, a subtle correctness bug that's hard to catch in manual QA but common at real network latency.",
+        "realWorldExample": "This is a textbook race condition solved with the browser AbortController API or RxJS switchMap, both purpose-built to cancel superseded in-flight requests in autocomplete/search-as-you-type UIs."
+      },
+      {
+        "id": "search-index-staleness",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "moderate",
+        "description": "A seller updates a product's price or marks it out of stock, but the search index (often a denormalized copy of the database for performance) takes minutes to reflect the change, so search still shows stale data.",
+        "idealResponse": "Define and communicate an explicit staleness SLA (e.g., near-real-time via change-data-capture into the index, or a documented 'up to 5 minutes' lag), and ensure the product detail page itself always reads from the source of truth so price/stock are never wrong at the point of purchase even if search listings lag.",
+        "whyItMatters": "Search indexes are eventually consistent by design for performance reasons; if the detail/checkout path also trusts the stale index, customers can be shown or even attempt to buy products that are actually sold out or repriced.",
+        "realWorldExample": "This is the standard read-your-writes vs. eventual-consistency tradeoff behind search infrastructure like Elasticsearch or Solr sitting alongside a transactional database of record."
+      },
+      {
+        "id": "out-of-stock-visibility-policy",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "minor",
+        "description": "A product is out of stock; should it disappear from search entirely, or remain visible but clearly marked, and if visible, where should it rank relative to in-stock items?",
+        "idealResponse": "Keep out-of-stock items discoverable (for SEO, restock notification signup, and browsing continuity) but visually de-emphasize them and demote their ranking below in-stock equivalents, with a clear 'Out of stock — notify me' affordance.",
+        "whyItMatters": "Hiding out-of-stock items entirely breaks SEO landing pages and loses the ability to capture restock-notification demand; but ranking them above in-stock items frustrates users trying to actually buy something now.",
+        "realWorldExample": "Most large retail catalogs (e.g., Target, Best Buy) keep out-of-stock product pages live with 'notify me when available' rather than delisting them, precisely to preserve SEO equity and capture demand."
+      },
+      {
+        "id": "sponsored-listing-disclosure",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "severe",
+        "description": "A retailer sells 'sponsored placement' slots that let a brand's product rank above more relevant organic results in search; this needs to be visually distinguished from organic ranking.",
+        "idealResponse": "Label sponsored results with a clear, persistent 'Sponsored' or 'Ad' tag adjacent to the listing (not a tiny icon or tooltip-only disclosure), and cap the number/position of sponsored slots so they don't dominate the fold above genuinely relevant organic matches.",
+        "whyItMatters": "Undisclosed or weakly-disclosed paid placement mixed into organic search results is a deceptive-advertising risk under FTC endorsement/native-advertising guidance and erodes user trust in the relevance of search once discovered.",
+        "realWorldExample": "The FTC's guidance on native advertising and 'Dot Com Disclosures' requires that sponsored content be clearly and conspicuously labeled as such, distinct from organic content, which is why marketplaces like Amazon label sponsored search results explicitly."
+      },
+      {
+        "id": "aria-live-result-count",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "moderate",
+        "description": "A screen-reader user applies a filter; sighted users visually see the result count change from '128 results' to '12 results,' but a screen reader reading top-to-bottom gives no indication anything changed unless it's explicitly announced.",
+        "idealResponse": "Wrap the result count and result list container in an aria-live=\"polite\" region so assistive technology announces the updated count (e.g., '12 results found') automatically after a filter is applied, without moving keyboard focus away from the filter control.",
+        "whyItMatters": "Without a live region, screen reader users have no way to know a filter action succeeded or changed anything, effectively making the filtering feature unusable for them even though it's fully functional visually.",
+        "realWorldExample": "WCAG 2.1 Success Criterion 4.1.3 (Status Messages) exists specifically for this pattern; dynamic content updates that don't move focus must still be programmatically announced, typically via ARIA live regions."
+      },
+      {
+        "id": "search-query-injection",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "critical",
+        "description": "A raw search query string is passed directly into a backend query (e.g., a SQL LIKE clause, an OpenSearch query_string query, or a regex) without sanitization, and a malicious or malformed query like an SQL-injection payload or a catastrophic-backtracking regex is submitted.",
+        "idealResponse": "Never interpolate raw user input into query languages; use parameterized queries or the search engine's structured query DSL (e.g., Elasticsearch's match query object rather than raw query_string), validate/escape special characters, and impose input length limits and timeouts to prevent both injection and ReDoS.",
+        "whyItMatters": "Unsanitized search input is a classic injection vector that can lead to data exfiltration, data corruption, or denial of service via catastrophic regex backtracking, one of the highest-severity, most well-documented classes of web vulnerabilities.",
+        "realWorldExample": "This maps directly to OWASP Top 10 injection risks (A03:2021), and is why search engines like Elasticsearch strongly recommend structured query DSL objects over raw query_string/simple_query_string parsing of untrusted input."
+      },
+      {
+        "id": "autocomplete-cross-user-leakage",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "critical",
+        "description": "Search-as-you-type suggestions are powered by a cache of recent or popular queries; if that cache is keyed too broadly (e.g., by IP or shared session bucket rather than per-account) or pulls from another user's saved search history, one user's autocomplete can surface another user's private query or account data.",
+        "idealResponse": "Scope personalized autocomplete suggestions strictly to the authenticated user's own ID (never IP, device fingerprint, or shared cache bucket alone), and keep any 'trending searches' suggestion pool built only from aggregated, anonymized query data with no PII fields included.",
+        "whyItMatters": "Cross-user data leakage in autocomplete is a privacy incident class of its own; even a single leaked query (e.g., someone else's medical, financial, or personal search) can constitute a reportable data breach and destroy user trust in the product.",
+        "realWorldExample": "This is the same class of bug behind well-documented 'shared cache key' privacy bugs in personalization systems, and is why privacy reviews specifically check that per-user personalization signals are partitioned by authenticated user ID, not IP or session bucket."
+      },
+      {
+        "id": "zero-result-auto-relax",
+        "category": "UX",
+        "pieceType": "knight",
+        "severity": "minor",
+        "description": "Instead of just telling the user their five-filter combination has no matches, the system can proactively detect which single filter, if removed, would yield results, and offer that as a one-tap fix rather than making the user guess through trial and error.",
+        "idealResponse": "When a query returns zero results, run a lightweight backend check of which individual filter removal(s) would produce non-zero results, and surface it as 'Remove \"Size: XS\" to see 14 results' rather than a generic 'try adjusting your filters' message.",
+        "whyItMatters": "Generic zero-result guidance still puts the cognitive burden of trial-and-error back on the user; a naive implementation stops at 'no results found' and leaves conversion on the table even though the fix is computable and cheap.",
+        "realWorldExample": "This pattern mirrors faceted-search relaxation techniques used in enterprise search/e-commerce platforms, where facet counts are pre-computed per filter combination specifically to power this kind of 'closest non-empty result set' suggestion."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 70, "maxUnresolvedCritical": 0 },
+    "xpReward": 260,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 0 }
+  },
+  {
+    "id": "subscription-cancellation",
+    "title": "Subscription Cancellation & Retention",
+    "domain": "Billing & Retention",
+    "difficulty": "practitioner",
+    "description": "A player is redesigning the cancellation flow for a subscription product after regulatory and customer-trust pressure to make cancellation as easy as sign-up. They must balance legitimate retention business goals against dark-pattern risk and legal exposure.",
+    "requiredConcepts": ["cancellation flow parity", "dark patterns & regulatory scrutiny", "involuntary vs voluntary churn", "idempotent billing operations", "proration & refund policy"],
+    "learningGoals": [
+      "Design a cancellation flow that meets 'as easy to cancel as to sign up' regulatory expectations",
+      "Differentiate retention offers from dead-end dark patterns",
+      "Ensure cancellation and refund operations are idempotent and race-condition-free",
+      "Disclose proration, refund, and data retention terms clearly at the moment of cancellation",
+      "Handle involuntary churn (failed payments) distinctly from voluntary cancellation"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "cancellation-flow-parity",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "A user can subscribe with two clicks and a card number, but to cancel they must call a phone line during business hours or navigate through five nested settings menus.",
+        "idealResponse": "Provide a self-service cancel path reachable in the same number of steps (or fewer) as signup, available through the same channel the user subscribed in (e.g., in-app if subscribed in-app, web if subscribed on web), with no mandatory phone call or live chat gate.",
+        "whyItMatters": "Asymmetric cancellation friction (easy to join, hard to leave) is one of the most litigated and regulated dark patterns in subscription business models, and it directly damages brand trust even among users who never try to cancel, once publicized.",
+        "realWorldExample": "The FTC's 2024 'click-to-cancel' rulemaking under the Restore Online Shoppers' Confidence Act (ROSCA) explicitly targets this asymmetry, requiring cancellation to be at least as easy as enrollment for negative-option subscriptions."
+      },
+      {
+        "id": "cancellation-effective-date-clarity",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "When a user cancels mid-billing-cycle, it's ambiguous to them whether access ends immediately or continues until the end of the period they already paid for.",
+        "idealResponse": "State explicitly at confirmation: 'Your subscription is canceled. You'll keep full access until [specific date], and you will not be charged again.' Send a confirmation email restating the same date.",
+        "whyItMatters": "Ambiguity here causes a spike in support tickets and chargeback disputes (users believing they were charged after canceling, or lost access they already paid for), both of which are costly and erode trust.",
+        "realWorldExample": "This is standard practice across SaaS billing platforms like Stripe Billing, which explicitly model 'cancel at period end' vs. 'cancel immediately' as distinct, user-facing states precisely to avoid this ambiguity."
+      },
+      {
+        "id": "retention-offer-dead-end",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "critical",
+        "description": "A user clicks 'Cancel subscription' and is shown a retention offer (discount, pause option); if they decline it, the flow loops back to another offer, or the actual cancel confirmation button is visually de-emphasized or hidden below the fold, making it unclear how to actually finish canceling.",
+        "idealResponse": "Present at most one retention offer screen with an equally prominent 'No thanks, cancel anyway' action alongside the offer; never loop the user back through additional offers after a decline, and make the final cancellation confirmation button as visually prominent as the offer's accept button.",
+        "whyItMatters": "A cancellation flow that never actually lets the user complete the action (via loops, hidden buttons, or disproportionate visual weighting) is a core dark pattern that fully blocks the user's ability to achieve their goal and is a direct regulatory red flag.",
+        "realWorldExample": "This 'roach motel' pattern (easy to get in, hard to get out) is explicitly named and targeted in FTC dark patterns enforcement guidance and in the 2024 click-to-cancel rule's prohibition on additional steps or delays beyond what was required to subscribe."
+      },
+      {
+        "id": "involuntary-vs-voluntary-churn",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "moderate",
+        "description": "A subscription lapses because a credit card was declined (involuntary churn), but the system treats it identically to a user-initiated cancellation, immediately revoking access and sending a 'sorry to see you go' email instead of a payment-recovery flow.",
+        "idealResponse": "Route failed-payment lapses into a distinct dunning workflow: retry the charge on a schedule (e.g., days 1, 3, 5, 7), keep access active or in a grace period during retries, and message the user about updating their payment method rather than treating it as an intentional cancellation.",
+        "whyItMatters": "Conflating involuntary and voluntary churn both loses recoverable revenue (many failed payments are just expired cards, not intent to leave) and sends the wrong message to a customer who didn't choose to cancel.",
+        "realWorldExample": "This is the standard 'dunning management' pattern implemented by billing platforms like Stripe and Recurly, which run smart retry schedules and distinguish involuntary churn from voluntary cancellation in their churn analytics."
+      },
+      {
+        "id": "idempotent-cancellation-operation",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "A user double-clicks 'Confirm cancellation' on a slow connection, or the client retries a timed-out request; without idempotency protection, this can trigger two cancellation events, two refund issuances, or a cancel-then-erroneous-reactivate sequence.",
+        "idealResponse": "Generate a client-side idempotency key per cancellation attempt and have the backend deduplicate on that key, so retried or duplicate requests return the same result as the original without re-executing the refund or state transition a second time.",
+        "whyItMatters": "Non-idempotent billing operations under retry/double-submit conditions can cause duplicate refunds (direct revenue loss) or corrupted subscription state, both of which require manual finance/support cleanup.",
+        "realWorldExample": "This is exactly why Stripe's API requires an Idempotency-Key header on mutating requests like refunds and subscription cancellations, a documented, standard pattern for safe retries in payment systems."
+      },
+      {
+        "id": "proration-refund-disclosure",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A user cancels 10 days into a 30-day billing cycle they already paid for in full; the policy on whether they get a prorated cash refund, a credit, or nothing at all is not stated until after they've already committed to canceling, if at all.",
+        "idealResponse": "State the refund/proration policy explicitly at the cancellation confirmation step, before the user finalizes ('You'll keep access through [date]; per our policy, unused time is not refunded but will be issued as account credit'), matching whatever policy is written in the Terms of Service.",
+        "whyItMatters": "Surprise proration outcomes discovered after the fact, rather than disclosed before, are a leading driver of chargebacks and 'unauthorized charge' disputes with card networks, which carry direct fees and account risk for the merchant.",
+        "realWorldExample": "Card network chargeback reason codes (e.g., Visa's 'Not as Described' or 'Credit Not Processed' categories) are frequently triggered by exactly this kind of undisclosed refund/proration mismatch."
+      },
+      {
+        "id": "downgrade-as-alternative",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A user cancels because they only use a subset of features on an expensive tier; the business could legitimately retain them by offering a cheaper tier instead of losing the customer entirely, but this must be offered transparently rather than used to obscure the cancel path.",
+        "idealResponse": "Offer a genuine downgrade-to-lower-tier option as a clearly labeled alternative alongside (not instead of) the cancel option, ideally informed by the user's stated cancellation reason (e.g., 'too expensive' shows the cheaper tier's price and feature diff directly).",
+        "whyItMatters": "Done transparently, tier downgrades are legitimate retention that benefits both sides (lower churn, retained lower-margin revenue instead of zero); done as a substitute for the cancel button, it becomes the same dark pattern as an endless retention-offer loop.",
+        "realWorldExample": "This is standard practice at subscription businesses with tiered pricing (e.g., streaming or SaaS products offering an ad-supported or lower-feature tier as a save option), distinguishable from dark patterns only by whether 'cancel anyway' remains equally accessible."
+      },
+      {
+        "id": "cancellation-modal-focus-trap",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "moderate",
+        "description": "The cancellation confirmation appears in a modal dialog; a keyboard-only user tabs into it but focus isn't trapped inside, so tabbing continues to background page elements, or focus isn't returned to a sensible location when the modal closes.",
+        "idealResponse": "Trap focus within the modal while open (cycling Tab/Shift+Tab only among its own focusable elements), set initial focus to the modal's heading or first actionable control, and return focus to the triggering 'Cancel subscription' button when the modal is dismissed.",
+        "whyItMatters": "A non-trapped or mismanaged focus modal is disorienting or unusable for keyboard and screen-reader users, who may end up interacting with hidden background content without realizing the modal is still open.",
+        "realWorldExample": "This is codified in the W3C ARIA Authoring Practices Guide's Dialog (Modal) pattern, which specifies focus trapping and focus-return behavior as required, not optional, implementation details."
+      },
+      {
+        "id": "cancellation-csrf-protection",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "severe",
+        "description": "The cancellation endpoint is a simple authenticated POST/GET request; if it lacks CSRF protection, a malicious site could embed a hidden form or auto-submitting request that silently cancels a logged-in victim's subscription when they merely visit an unrelated page.",
+        "idealResponse": "Require a CSRF token (or use SameSite=Strict/Lax cookies plus a double-submit token) validated server-side on the cancellation request, and never allow a state-changing action like cancellation to be triggered by a simple GET request.",
+        "whyItMatters": "A cancellation endpoint vulnerable to CSRF lets an attacker cancel other users' subscriptions without their knowledge or consent purely by getting them to load a malicious page while authenticated, a real account-integrity and revenue-loss vector.",
+        "realWorldExample": "This is the canonical CSRF example used throughout OWASP's documentation, which is why state-changing endpoints are required to use anti-CSRF tokens or SameSite cookie protections, not GET requests."
+      },
+      {
+        "id": "post-cancellation-data-retention-disclosure",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "critical",
+        "description": "After cancellation, it's unclear to the user, and possibly unhandled internally, what happens to their data: is it deleted immediately, retained for billing/audit purposes, or kept indefinitely in case they resubscribe, and how do they exercise a legal right to deletion?",
+        "idealResponse": "Disclose at cancellation what data is retained and for how long (e.g., 'Your usage data is kept for 30 days in case you resubscribe, then deleted; billing records are retained 7 years for tax compliance'), and provide a clear path to submit a formal deletion request that is honored within the legally required window.",
+        "whyItMatters": "Failing to define or disclose post-cancellation data handling is both a user-trust issue and a direct compliance gap under data protection law, since 'right to erasure' requests have statutory response deadlines and retaining data with no defined purpose or schedule is itself noncompliant.",
+        "realWorldExample": "GDPR Article 17 (Right to Erasure) and CCPA's deletion-request provisions both require organizations to have a defined, disclosed data retention and deletion process, including for former customers, not an open-ended 'keep everything forever' default."
+      },
+      {
+        "id": "cancellation-reason-driven-alternative",
+        "category": "UX",
+        "pieceType": "knight",
+        "severity": "minor",
+        "description": "Instead of a single generic 'Are you sure?' cancellation prompt, the flow can ask a lightweight one-question 'why are you leaving' and route to a genuinely relevant alternative (e.g., 'too expensive' shows a downgrade tier; 'not using it enough' offers a 30-day pause) rather than a one-size-fits-all retention offer.",
+        "idealResponse": "Ask a single optional, skippable reason-for-leaving question, and use the answer to surface one contextually relevant alternative (pause, downgrade, or feature-specific help) instead of a generic blanket discount offer shown to everyone regardless of their stated reason.",
+        "whyItMatters": "Generic, non-contextual retention offers convert poorly and can feel manipulative to users whose actual problem (e.g., a confusing feature, not price) the offer doesn't address; a naive implementation just reuses one discount offer for every cancellation reason.",
+        "realWorldExample": "This mirrors 'pause subscription' features offered by streaming and fitness-app subscriptions as a lower-commitment alternative to full cancellation, targeted specifically at users who cite temporary non-use rather than dissatisfaction with price or product."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 72, "maxUnresolvedCritical": 0 },
+    "xpReward": 280,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 280 }
+  },
+  {
+    "id": "notification-preferences",
+    "title": "Notification Preferences & Consent",
+    "domain": "Messaging & Consent",
+    "difficulty": "practitioner",
+    "description": "A player is building the notification preference center for an app that sends push, email, and SMS across transactional and marketing use cases. They must design granular, compliant consent controls without creating so much friction that users just hit 'unsubscribe from everything.'",
+    "requiredConcepts": ["granular consent (transactional vs marketing)", "double opt-in & consent audit trails", "one-click unsubscribe", "quiet hours & timezone-aware delivery", "list hygiene & sender reputation"],
+    "learningGoals": [
+      "Separate transactional from marketing notification consent so users can't accidentally silence critical account alerts",
+      "Implement a legally compliant one-click unsubscribe path",
+      "Design default opt-in/opt-out states that satisfy consent regulations across channels",
+      "Keep an auditable record of consent changes for compliance",
+      "Reduce full opt-out/complaint rates by offering graduated alternatives to unsubscribing entirely"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "granular-notification-toggles",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A user wants product update emails but not promotional discount emails, and wants push notifications for order status but not for 'new features you might like'; a single master on/off toggle can't express this.",
+        "idealResponse": "Break notification preferences into distinct categories (e.g., Order Updates, Security Alerts, Product News, Promotions) crossed with channel (push/email/SMS), each independently toggleable, with transactional/security categories either non-optional or clearly marked as required for account safety.",
+        "whyItMatters": "All-or-nothing notification controls push users toward the extreme of opting out of everything, including notifications they'd actually want, which silently reduces engagement and can cause them to miss critical account or security alerts.",
+        "realWorldExample": "This granular category-by-channel matrix is the standard preference-center pattern used by email service providers like Braze, Iterable, and SendGrid specifically because blanket unsubscribes have a measurably higher full-opt-out rate than granular ones."
+      },
+      {
+        "id": "one-click-unsubscribe",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "critical",
+        "description": "A marketing email's unsubscribe link requires the user to log in, navigate to settings, and confirm across multiple pages before the opt-out takes effect.",
+        "idealResponse": "Implement a true one-click unsubscribe: the email includes a direct, pre-authenticated link (or List-Unsubscribe header) that immediately opts the user out of that message category with a single click and no login requirement, per RFC 8058 (one-click List-Unsubscribe).",
+        "whyItMatters": "Making unsubscribe difficult is both a spam-complaint driver (users who can't easily unsubscribe hit 'Report Spam' instead, damaging sender reputation and deliverability for all of the company's email) and, for marketing email in the US, a CAN-SPAM Act compliance failure with per-email statutory penalties.",
+        "realWorldExample": "RFC 8058 defines the one-click unsubscribe mechanism now required by Gmail and Yahoo's bulk sender requirements, and CAN-SPAM has long required marketing email to include a working opt-out mechanism honored within 10 business days."
+      },
+      {
+        "id": "notification-preview-before-optin",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "minor",
+        "description": "A user is asked to opt into 'Weekly Digest' notifications with no indication of what frequency 'weekly' actually means in practice or what a sample notification looks like.",
+        "idealResponse": "Show a concrete example of the notification content and confirm the actual cadence (e.g., 'Every Monday at 9am, a summary of your week's activity, here's a sample') before or at the point of opt-in, not just a category label.",
+        "whyItMatters": "Vague opt-in labels lead to expectation mismatches that surface later as unsubscribes or spam complaints once the user sees what they actually signed up for, a preventable, low-cost fix at the point of consent.",
+        "realWorldExample": "This mirrors best-practice email preference centers that show a live sample or past digest issue during signup specifically to calibrate user expectations before consent is captured."
+      },
+      {
+        "id": "cross-device-preference-sync-race",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "A user disables marketing push notifications on the web app; due to a caching layer or asynchronous sync between the preference service and the push-delivery service, they still receive a marketing push on their phone minutes later.",
+        "idealResponse": "Treat the preference write as the source of truth with synchronous or near-synchronous propagation (e.g., the push-delivery service checks current preference state at send-time rather than relying on a cached snapshot, or cache invalidation triggers immediately on preference change), and fail closed (don't send) if preference state can't be confirmed fresh.",
+        "whyItMatters": "A user who explicitly opts out and then receives the exact notification they just disabled experiences it as broken trust and a clear consent violation, not just a minor bug, a top driver of spam complaints and app uninstalls.",
+        "realWorldExample": "This is the classic cache-invalidation-vs-consistency tradeoff in distributed systems; send-time systems for compliance-sensitive actions generally favor reading fresh state or failing closed over serving a stale cached 'preferences' snapshot."
+      },
+      {
+        "id": "quiet-hours-timezone-aware-send",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "moderate",
+        "description": "A notification scheduled for '9am' is sent using the server's timezone (e.g., UTC) rather than the user's local timezone, resulting in push notifications arriving at 2am for users in certain regions.",
+        "idealResponse": "Store the user's timezone (derived from device settings or profile) and compute send windows relative to it, with a configurable 'quiet hours' range (e.g., no non-critical notifications between 9pm-8am local time) that transactional/urgent alerts can override but marketing/digest notifications cannot.",
+        "whyItMatters": "Late-night notifications are one of the most reliable drivers of app uninstalls and notification-permission revocation, since they're perceived as intrusive regardless of the content's actual value.",
+        "realWorldExample": "Both iOS and Android's notification frameworks support scheduled/timezone-aware delivery, and major notification platforms (e.g., Braze, OneSignal) offer 'intelligent delivery windows' or quiet-hours settings specifically to avoid this failure mode."
+      },
+      {
+        "id": "marketing-default-optin-state",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "severe",
+        "description": "When a new user signs up, the marketing-email checkbox defaults to checked (pre-ticked), relying on the user to notice and uncheck it rather than actively choosing to opt in.",
+        "idealResponse": "Default marketing/promotional consent to unchecked (opt-in required) in jurisdictions requiring affirmative consent (e.g., EU under GDPR/ePrivacy), while transactional notifications (order confirmations, security alerts) can remain on by default since they're necessary for the service itself, not marketing.",
+        "whyItMatters": "Pre-checked marketing consent boxes are widely treated as invalid consent under opt-in consent regimes, meaning every marketing send to a user who never affirmatively checked the box is a compliance violation, not just a UX preference issue.",
+        "realWorldExample": "GDPR's consent requirements (recital 32 and Article 4(11)) explicitly state that consent must be an unambiguous, affirmative act, and pre-ticked boxes are specifically called out as not constituting valid consent."
+      },
+      {
+        "id": "dormant-list-reconfirmation",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A user hasn't opened any marketing email in 18 months; the system keeps sending to them indefinitely rather than checking whether they still want to hear from the brand.",
+        "idealResponse": "Run a periodic re-permission campaign for long-dormant, non-engaging addresses (e.g., 'We haven't heard from you in a while, click to stay subscribed') and suppress/remove addresses that don't re-engage, rather than mailing an unengaged list forever.",
+        "whyItMatters": "Continuing to mail a dormant, unengaged list depresses overall open/click rates, which major mailbox providers use as a sender-reputation signal, degrading inbox placement (deliverability) for the company's email to everyone, not just the dormant users.",
+        "realWorldExample": "This 're-engagement / sunset policy' is a standard email deliverability practice recommended by ESPs and mailbox providers like Gmail specifically because engagement-based reputation scoring affects whether all of a sender's mail lands in inbox vs. spam folder."
+      },
+      {
+        "id": "sms-notification-consent-verification",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "severe",
+        "description": "A user enters a phone number to enable SMS order alerts, but the number is a reassigned/recycled number that previously belonged to someone else (common with prepaid and churned numbers); without verification, SMS notifications go to a stranger.",
+        "idealResponse": "Require a verification code (OTP) sent to the entered number before enabling any SMS notification category, so consent is tied to a number the current entrant actually controls, not just typed into a form.",
+        "whyItMatters": "Sending notifications, some of which may contain order details or account information, to an unverified, potentially reassigned phone number is both a privacy leak to a stranger and a TCPA compliance risk, since consent must be tied to the actual current subscriber of that number.",
+        "realWorldExample": "TCPA (Telephone Consumer Protection Act) liability and carrier guidance both point to phone number reassignment as a known risk, which is why OTP verification before enabling SMS consent is standard practice, and why carriers maintain reassigned-number databases for compliance checks."
+      },
+      {
+        "id": "notification-content-screen-reader-readability",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "A push notification's entire content is a single emoji and an image with no text alternative (e.g., a promotional banner image with the offer text baked into the image pixels), leaving no readable content for a screen reader.",
+        "idealResponse": "Ensure every notification includes meaningful text content independent of any emoji or image (e.g., '20% off ends tonight' alongside the emoji, not just the emoji alone), so VoiceOver/TalkBack announces the actual offer, not just an emoji name or nothing.",
+        "whyItMatters": "Notifications with no textual content are functionally blank to screen reader users, silently excluding them from time-sensitive information (like a sale ending or a security alert) that sighted users receive normally.",
+        "realWorldExample": "This follows the same principle as WCAG's requirement for text alternatives for non-text content (1.1.1), applied to push notification payloads rather than webpage images."
+      },
+      {
+        "id": "consent-audit-trail-logging",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "critical",
+        "description": "A regulator or a user disputes whether they ever consented to receive marketing SMS/email; the company has no record of when, how, or under what disclosed terms consent was captured, only the current on/off state of a preference flag.",
+        "idealResponse": "Log an immutable, timestamped consent record for every opt-in/opt-out event, including the channel, category, the exact disclosure text shown at the time, and the mechanism (checkbox, double opt-in email click, SMS keyword reply), retained for as long as required to defend against disputes.",
+        "whyItMatters": "Without an audit trail, the company cannot prove consent existed if challenged by a regulator or in litigation, which shifts the burden toward assuming non-consent; a current boolean flag with no history is not legally defensible evidence of when or how consent was obtained.",
+        "realWorldExample": "TCPA and GDPR enforcement actions both hinge on the sender's ability to demonstrate valid consent existed at time of send, which is why compliance-grade marketing platforms maintain versioned, timestamped consent logs rather than a single mutable preference field."
+      },
+      {
+        "id": "snooze-instead-of-unsubscribe",
+        "category": "UX",
+        "pieceType": "knight",
+        "severity": "moderate",
+        "description": "A user who's mildly annoyed by notification volume, but doesn't actually want to stop hearing from the app forever, is only given a binary 'unsubscribe from everything' option, so they take the extreme action instead of a lighter one that would have kept them engaged long-term.",
+        "idealResponse": "Offer a 'snooze all notifications for 7/30 days' option alongside the full unsubscribe path, presented at the moment a user is about to unsubscribe entirely, so temporary fatigue doesn't have to end in permanent opt-out.",
+        "whyItMatters": "A naive binary subscribe/unsubscribe model forces users experiencing temporary notification fatigue into a permanent decision, losing long-term engagement that a lighter-touch temporary pause would have preserved.",
+        "realWorldExample": "This mirrors 'snooze' or 'mute for 30 days' patterns used in some messaging and social apps as an alternative to hard-unsubscribing from a channel, reducing full opt-out rates by giving users a proportionate response to temporary fatigue."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 70, "maxUnresolvedCritical": 0 },
+    "xpReward": 270,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 260 }
+  },
+  {
+    "id": "multi-step-onboarding",
+    "title": "Multi-Step Onboarding Form",
+    "domain": "Onboarding",
+    "difficulty": "practitioner",
+    "description": "A player is designing a multi-step onboarding form (account details, profile info, preferences, verification) for a new user signup flow. The challenge is minimizing drop-off across steps while still collecting the data the business genuinely needs, and doing so accessibly and securely.",
+    "requiredConcepts": ["progressive disclosure & field minimization", "partial-save/resume state", "idempotent form submission", "focus management across steps", "progressive profiling"],
+    "learningGoals": [
+      "Design multi-step forms that persist progress across sessions and devices",
+      "Minimize required fields at signup by deferring optional data collection",
+      "Prevent duplicate submissions from double-clicks or network retries",
+      "Manage keyboard focus correctly as steps and validation errors change",
+      "Handle sensitive PII fields collected mid-onboarding with appropriate security and minimal retention"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "onboarding-progress-indicator",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A 5-step onboarding form gives no indication of how many steps remain or lets the user go back to step 2 to fix something without losing everything they entered in steps 3 and 4.",
+        "idealResponse": "Show a persistent step indicator (e.g., 'Step 3 of 5') and allow backward navigation that preserves already-entered data in later steps, re-populating fields exactly as the user left them.",
+        "whyItMatters": "Without visible progress and safe backward navigation, users overestimate how much is left (increasing abandonment) or lose already-entered data when correcting an earlier mistake, both of which directly inflate onboarding drop-off rates.",
+        "realWorldExample": "Step indicators with preserved state are a standard wizard-pattern UX practice; the alternative, losing later-step data on back-navigation, is one of the most commonly cited onboarding complaints in usability testing of multi-step forms."
+      },
+      {
+        "id": "inline-validation-timing",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "minor",
+        "description": "An email field shows a red 'Invalid email' error on every keystroke as the user is still mid-typing their address, rather than waiting until they've finished.",
+        "idealResponse": "Validate on blur (when the user leaves the field) or on submit, not on every keystroke, and once an error has been shown, it's acceptable to re-validate live as they correct it so the error clears as soon as it's fixed.",
+        "whyItMatters": "Keystroke-level validation shows false-positive errors on incomplete input, which reads as the form being broken or overly aggressive, increasing perceived friction and abandonment even when the eventual input would have been valid.",
+        "realWorldExample": "This on-blur-then-live-on-correction pattern is a widely documented form-validation best practice (e.g., Nielsen Norman Group usability research on inline validation) precisely because premature error states measurably increase form abandonment."
+      },
+      {
+        "id": "autocomplete-attribute-prefill",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "minor",
+        "description": "Onboarding fields for name, email, address, and phone don't use standard HTML autocomplete attributes, so browser/password-manager autofill can't populate them even though the user has this data saved.",
+        "idealResponse": "Set semantic autocomplete attribute values (e.g., autocomplete=\"email\", autocomplete=\"tel\", autocomplete=\"street-address\", autocomplete=\"given-name\") on each field so browsers and password managers can correctly auto-fill them.",
+        "whyItMatters": "Missing or incorrect autocomplete attributes force users to hand-type data the browser already has saved, adding avoidable friction and typo risk to every single onboarding session, at effectively zero cost to fix.",
+        "realWorldExample": "The WHATWG HTML Living Standard defines a specific vocabulary of autocomplete tokens exactly so form fields can be unambiguously mapped to autofill-able data types across browsers."
+      },
+      {
+        "id": "partial-save-resume",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "A user completes 3 of 5 onboarding steps, closes the browser tab or the app crashes, and returns later to find the entire form has reset to step 1 with all their entered data gone.",
+        "idealResponse": "Persist form state server-side (or in durable client storage synced to the server) after each step completes, keyed to the user's session/account, and on return, resume exactly at the last completed step with prior answers pre-populated.",
+        "whyItMatters": "Losing all progress on an interrupted session is one of the highest-impact, most preventable causes of onboarding abandonment, since users who were interrupted (not who quit intentionally) are effectively punished for a browser crash or a phone call.",
+        "realWorldExample": "This is the standard 'save and continue later' pattern used in long government and financial forms (e.g., tax filing software, mortgage applications) where session interruption is common and resuming from a draft state is considered a baseline requirement."
+      },
+      {
+        "id": "idempotent-onboarding-submission",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "A user on a slow connection clicks 'Create Account' and, seeing no immediate response, clicks it again; without deduplication, this can create two accounts, send two verification emails, or trigger two downstream provisioning workflows for one user.",
+        "idealResponse": "Disable the submit button immediately on first click, generate an idempotency key for the submission request, and have the backend treat duplicate keys (or duplicate email/phone within a short window) as a no-op that returns the original result rather than creating a second record.",
+        "whyItMatters": "Duplicate account creation from double-submission causes downstream data integrity problems (duplicate billing profiles, confused support tickets, split activity history) that are expensive to detect and merge after the fact.",
+        "realWorldExample": "This is the same idempotency-key pattern used broadly in payment and account-provisioning APIs (e.g., Stripe's Idempotency-Key header) applied to account-creation endpoints specifically to make retries and double-clicks safe."
+      },
+      {
+        "id": "progressive-profiling-field-minimization",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "The onboarding form asks for job title, company size, referral source, and marketing preferences all before the user has even created their account or seen the product, even though none of it is required to start using the core feature.",
+        "idealResponse": "Collect only the fields strictly required to create a functional account at signup (e.g., email, password) and defer 'nice to have' business-intelligence fields (job title, company size, referral source) to a later point after first value is delivered, or make them optional and skippable.",
+        "whyItMatters": "Every additional required field at signup measurably increases abandonment before the user has experienced any value from the product; front-loading business-analytics data collection ahead of the account-creation minimum trades signups for internal reporting convenience.",
+        "realWorldExample": "This 'progressive profiling' approach, collecting minimal data at signup and enriching the profile over time, is a standard growth/marketing-ops practice specifically because signup-step count has a well-documented inverse relationship with conversion rate."
+      },
+      {
+        "id": "abandonment-recovery-consent",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A user starts onboarding, abandons at step 2, and the business wants to send a recovery email nudging them to finish; but this email itself is a marketing-adjacent communication that needs the same consent handling as any other outbound message.",
+        "idealResponse": "Send abandonment-recovery emails only using the email address's implied transactional context (they gave it specifically to create this account) with a limited number of nudges (e.g., 1-2 emails over a week), and include the same easy unsubscribe mechanism as any other email, without adding them to the general marketing list without separate consent.",
+        "whyItMatters": "Treating an abandoned-signup email address as an open invitation to add them to full marketing rotation, rather than a narrowly-scoped, limited nudge, risks the same consent and spam-complaint issues as any unconsented marketing email, undermining the legitimacy of an otherwise reasonable recovery tactic.",
+        "realWorldExample": "This mirrors the CAN-SPAM/GDPR distinction between a narrowly-scoped transactional-adjacent message (tied to an action the user already initiated) and general marketing communication, which require different consent bases and both still require a working opt-out."
+      },
+      {
+        "id": "multistep-focus-management",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "severe",
+        "description": "When a user advances from step 2 to step 3 of the form, or submits a step with a validation error, keyboard/screen-reader focus stays wherever it was (e.g., on the now-removed 'Next' button) instead of moving to the new step's heading or the first error message.",
+        "idealResponse": "On step transition, programmatically move focus to the new step's heading; on validation failure, move focus to the first invalid field or an error summary listing all errors, so keyboard and screen-reader users are immediately oriented to what changed.",
+        "whyItMatters": "Without explicit focus management, screen reader users have no way to know the page content changed underneath them and may continue interacting with stale or now-invisible controls, effectively locking them out of completing the form even though it's visually functional.",
+        "realWorldExample": "WCAG 2.1 Success Criterion 2.4.3 (Focus Order) and the broader ARIA Authoring Practices guidance on multi-step/wizard patterns both specify that focus must move predictably to reflect programmatic content changes, not remain on now-stale controls."
+      },
+      {
+        "id": "bot-protection-without-captcha-fatigue",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "moderate",
+        "description": "A step collecting email/phone is a common target for automated bot signups (fake account creation for fraud or spam); a full image-based CAPTCHA on every onboarding step adds significant friction for legitimate users.",
+        "idealResponse": "Use invisible/risk-based bot detection (e.g., behavioral signals, honeypot fields, rate limiting per IP/device) as the first line of defense, and only escalate to an interactive CAPTCHA challenge for requests that score as suspicious, rather than showing a CAPTCHA to every user by default.",
+        "whyItMatters": "A CAPTCHA shown to 100% of users to stop the small fraction who are bots trades away conversion for all legitimate users; risk-based/adaptive challenges catch the same abuse while leaving the onboarding funnel frictionless for the vast majority of real users.",
+        "realWorldExample": "This is the model behind risk-based bot-mitigation products (e.g., invisible reCAPTCHA v3's score-based approach, or Cloudflare Turnstile), which only present an interactive challenge to traffic scored as likely automated rather than gating every request."
+      },
+      {
+        "id": "sensitive-pii-field-handling",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "critical",
+        "description": "Onboarding collects a sensitive field like date of birth or a government ID number (for age or identity verification) and stores it in the same plaintext database columns as non-sensitive profile fields like display name, with the same access controls and no defined retention limit.",
+        "idealResponse": "Encrypt sensitive PII fields at rest with field-level encryption (not just whole-disk/database encryption), restrict access via field-level permissions separate from general profile data access, and define a minimal retention policy (e.g., discard the raw ID number after verification succeeds, keeping only a verified/unverified boolean).",
+        "whyItMatters": "Sensitive identity fields stored with the same access breadth and retention as low-sensitivity profile data multiply the blast radius of any breach or insider-access incident, turning a routine data exposure into an identity-theft-grade incident.",
+        "realWorldExample": "This follows the data-minimization and purpose-limitation principles found in GDPR Article 5, applied more broadly to sensitive personal data: collect the minimum needed, for the minimum time, with access scoped only to what actually needs it."
+      },
+      {
+        "id": "nonlinear-step-completion",
+        "category": "UX",
+        "pieceType": "knight",
+        "severity": "critical",
+        "description": "The onboarding flow forces strict linear progression (must finish step 2 before step 3 is even viewable), but step 3 requires information the user doesn't have on hand right now (e.g., a company tax ID), so they abandon the entire flow instead of finishing the steps they could complete and returning later for the one blocker.",
+        "idealResponse": "Model onboarding as a checklist of independently completable steps rather than a strict linear gate: let users jump to and complete any step they have information for, mark the blocking step as 'pending' with a clear callout, and grant provisional/limited access to the product based on whatever steps are already complete.",
+        "whyItMatters": "A single missing piece of information in a strictly linear flow can block 100% of a user's onboarding progress even though they were ready and willing to complete four out of five steps, a fully preventable, self-inflicted drop-off cause once you decompose the flow into independent tasks.",
+        "realWorldExample": "This checklist-not-wizard model is the same pattern behind 'complete your profile' style onboarding used by professional network and marketplace apps, where a progress checklist with independently completable items outperforms a strict linear step-gate for completion rates."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 68, "maxUnresolvedCritical": 0 },
+    "xpReward": 250,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 240 }
+  },
+  {
+    "id": "in-app-support-chat",
+    "title": "In-App Support / Messaging",
+    "domain": "Customer Support",
+    "difficulty": "practitioner",
+    "description": "A player is designing the in-app customer support chat experience, including bot-to-human handoff, connection reliability, and handling of sensitive information users may paste into a conversation. The system must stay trustworthy, responsive, and compliant even when connections drop or users are frustrated.",
+    "requiredConcepts": ["bot/human handoff transparency", "PII/PAN redaction in transcripts", "reconnect with exponential backoff", "message delivery ordering guarantees", "SLA-based escalation queueing"],
+    "learningGoals": [
+      "Design transparent bot-to-human handoff that doesn't deceive users about who they're talking to",
+      "Build reliable reconnection and message delivery for chat over unstable connections",
+      "Redact sensitive data like payment card numbers from support transcripts before storage",
+      "Ensure chat updates are accessible to screen reader users without disrupting their focus",
+      "Detect user frustration signals and escalate proactively rather than looping a user in an unhelpful bot"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "bot-human-handoff-disclosure",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A user is chatting with an AI/bot agent styled and named to resemble a human support rep, with no clear indication of whether they're talking to a bot or a person at any given point in the conversation.",
+        "idealResponse": "Clearly label the chat participant as a bot at the start of the conversation and again at the moment of any handoff (e.g., 'You're now connected with Alex, a human agent'), rather than using an ambiguous human-sounding persona with no disclosure.",
+        "whyItMatters": "Deceiving users about whether they're talking to a bot or a human undermines informed consent about how to phrase requests and erodes trust once discovered, and is increasingly the subject of bot-disclosure regulation.",
+        "realWorldExample": "Several US states (e.g., California's bot disclosure law, SB 1001) require clear disclosure when a user is interacting with a bot in commercial contexts, reflecting a broader industry norm that automated agents should self-identify."
+      },
+      {
+        "id": "no-agent-available-fallback",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A user opens support chat outside of business hours or during a queue spike; the chat window just shows an endless 'Connecting...' spinner or silently drops the message with no explanation of what will happen next.",
+        "idealResponse": "Detect no-agent-available states explicitly and show a clear message with an expected wait time or an asynchronous fallback ('No agents available right now, leave a message and we'll email you within 4 hours, or browse our help center'), rather than a spinner with no resolution.",
+        "whyItMatters": "An indefinite loading state with no fallback path leaves users unsure whether their message was even sent, causing duplicate submissions, abandoned tickets, or a support-worthy issue going entirely unresolved.",
+        "realWorldExample": "This mirrors standard contact-center practice of providing queue position/wait-time estimates or an async callback/email option when live agents are unavailable, rather than an unbounded synchronous wait."
+      },
+      {
+        "id": "read-receipt-privacy-pressure",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "minor",
+        "description": "The chat shows the support agent a 'user is typing' indicator (generally fine) but also shows the user a 'seen' read receipt the moment the agent opens their message, creating pressure to respond immediately even when the agent is still researching the issue.",
+        "idealResponse": "Show typing indicators to help set mutual expectations, but avoid or make optional a 'seen'/read-receipt indicator on the user-facing side specifically for support contexts, where 'seen 10 minutes ago, no reply' reads as being ignored rather than being helped.",
+        "whyItMatters": "Read receipts in a support context, unlike casual messaging, create a false expectation of immediate response and can make users feel ignored during normal investigation time, increasing frustration and repeat messages rather than reducing them.",
+        "realWorldExample": "This reflects a deliberate design choice already made differently across messaging products; many customer-support-specific chat widgets omit read receipts entirely, unlike peer-to-peer messaging apps, precisely because of this expectation-mismatch risk."
+      },
+      {
+        "id": "websocket-reconnect-backoff-replay",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "A user's WebSocket connection drops (e.g., switching from WiFi to cellular, or a brief network blip); on reconnect, messages sent during the gap are either lost entirely or, if the client naively resends its outgoing queue, get delivered twice to the agent.",
+        "idealResponse": "Reconnect using exponential backoff with jitter to avoid thundering-herd reconnection storms, and on reconnect, replay only the messages the server hasn't acknowledged (tracked via message sequence numbers or IDs) so gaps are filled without duplicating already-delivered messages.",
+        "whyItMatters": "Lost messages in a support conversation mean the agent never sees what the user actually said, leading to confused, repeated troubleshooting, while duplicated messages clutter the transcript and can make the agent think the user repeated themselves intentionally.",
+        "realWorldExample": "Exponential backoff with jitter is the standard reconnection strategy recommended for any client reconnecting to a server at scale, and sequence-number-based replay/ack is the same mechanism TCP and many WebSocket-based chat protocols use to guarantee at-least-once, dedupable delivery."
+      },
+      {
+        "id": "multi-device-message-ordering",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "moderate",
+        "description": "A user has the support chat open simultaneously on their phone and in a browser tab; messages sent from one device don't appear on the other in the same order they were actually sent, or a reply from the agent appears on one device but not the other.",
+        "idealResponse": "Use a single server-side canonical message sequence (not per-device local ordering) and push every new message to all of a user's active sessions/devices via the same real-time channel, so both devices converge on an identical, correctly-ordered transcript.",
+        "whyItMatters": "Inconsistent transcripts across a user's own devices cause genuine confusion about what was actually said and to whom, undermining trust in the conversation record itself, which matters especially if the transcript is later referenced to resolve a dispute.",
+        "realWorldExample": "This is the same 'single source of truth ordering across multiple client sessions' problem solved by real-time messaging platforms, which assign a canonical server-side sequence number per conversation rather than trusting client-side timestamps."
+      },
+      {
+        "id": "tier-based-escalation-sla-transparency",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "Premium-tier customers get routed to a priority queue with much shorter wait times than free-tier customers, but free-tier users see no explanation for why their wait is long, and may assume the support system is simply broken or understaffed.",
+        "idealResponse": "Communicate an honest expected-wait-time estimate to every tier, even if the number differs, rather than showing an unexplained wait for lower tiers while saying nothing about the reason; consider disclosing that priority support is a paid-tier benefit rather than leaving the tiering invisible.",
+        "whyItMatters": "Silently deprioritizing a segment of users without any transparency about wait times reads as broken or neglectful support rather than an intentional, honest business tradeoff, damaging trust even among users who might understand and accept the tiering if it were disclosed.",
+        "realWorldExample": "This mirrors standard practice in tiered support/SLA models (e.g., cloud provider support plans like AWS Business vs. Enterprise support) which publish explicit response-time SLAs per tier so the tradeoff is transparent rather than an unexplained difference in experience."
+      },
+      {
+        "id": "canned-response-personalization-limits",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "minor",
+        "description": "An agent (or bot) uses a templated macro response that inserts the wrong customer name, order number, or product due to a stale template variable, producing an obviously copy-pasted, mismatched reply.",
+        "idealResponse": "Populate macro/template variables from the live conversation context at send-time (not from a previously-used template state), and have the composer visually flag unresolved template placeholders so an agent can't accidentally send a reply with an unfilled or wrong variable.",
+        "whyItMatters": "A visibly wrong templated response (wrong name, wrong order number) signals to the customer that they're being processed rather than helped, undermining trust in the support interaction more than a slightly slower but personalized reply would.",
+        "realWorldExample": "This is why help-desk platforms (e.g., Zendesk, Intercom macros) render template variables live against the current ticket/conversation context and typically warn or block sending when a required variable is missing or unresolved."
+      },
+      {
+        "id": "pan-pii-transcript-redaction",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "critical",
+        "description": "A frustrated user, trying to be helpful, pastes their full 16-digit credit card number and CVV into the chat to 'prove' a failed payment; without redaction, this raw card data is stored unmasked in the transcript database and potentially visible to any agent who later opens the conversation.",
+        "idealResponse": "Detect card-number-like patterns (e.g., via regex/Luhn-check matching) in real time as messages are sent, mask them before storage and before display to agents (e.g., showing only 'XXXX-XXXX-XXXX-1234'), and warn the user immediately not to share full card numbers in chat.",
+        "whyItMatters": "Storing unmasked payment card numbers in a support transcript system, typically not a PCI-DSS-scoped cardholder-data-environment system, creates unauthorized cardholder data storage, a direct compliance violation with real breach-liability exposure if that transcript store is ever compromised.",
+        "realWorldExample": "PCI-DSS explicitly restricts where and how primary account numbers (PANs) may be stored and requires masking when displayed; many support platforms implement automatic PAN-pattern detection and redaction specifically to keep chat/ticket systems out of full PCI-DSS scope."
+      },
+      {
+        "id": "chat-live-region-without-focus-steal",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "severe",
+        "description": "New incoming chat messages from the agent are announced by moving keyboard focus directly to the new message each time, which yanks a screen reader user's focus away from the text input they're actively composing a reply in.",
+        "idealResponse": "Announce new incoming messages via a polite aria-live region (so screen readers read them out without moving focus) while leaving focus in the message composer input undisturbed, so the user can keep typing uninterrupted while still hearing new messages arrive.",
+        "whyItMatters": "Repeatedly stealing focus to each new incoming message makes it impossible for a screen reader user to compose a multi-sentence reply without being interrupted mid-thought every time the other party sends something, effectively breaking the ability to have a real-time conversation.",
+        "realWorldExample": "This is the standard aria-live=\"polite\" chat pattern documented in the ARIA Authoring Practices Guide for live regions, explicitly distinguished from patterns that move focus, which are reserved for things requiring immediate user action."
+      },
+      {
+        "id": "transcript-retention-dsar-support",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "severe",
+        "description": "A user submits a data subject access/deletion request asking what personal data the company holds about them; support chat transcripts (which may contain names, order details, and incidentally-shared personal information) aren't included in the system that fulfills these requests because they live in a separate, unindexed chat-log store.",
+        "idealResponse": "Include support chat transcripts in the same data inventory and DSAR (data subject access request) fulfillment tooling as other personal data stores, with the ability to search, export, and delete a specific user's transcripts on request within the legally required response window.",
+        "whyItMatters": "A support chat system that's invisible to data-subject-request tooling means the company cannot actually fulfill 'what data do you have on me' or 'delete my data' requests completely, which is itself a compliance gap even if every other system is handled correctly.",
+        "realWorldExample": "GDPR Article 15 (right of access) and Article 17 (right to erasure) apply to all personal data regardless of which internal system stores it, which is why mature data-privacy programs maintain a full data inventory/map that explicitly includes support/chat logs, not just the primary user database."
+      },
+      {
+        "id": "frustration-signal-auto-escalation",
+        "category": "UX",
+        "pieceType": "knight",
+        "severity": "critical",
+        "description": "A user stuck in an unhelpful bot loop starts typing in all caps, repeats 'AGENT' or 'HUMAN' several times, or sends short, terse, rapid-fire messages, clear frustration signals that a naive bot keeps responding to with the same generic clarifying questions instead of recognizing the pattern.",
+        "idealResponse": "Detect frustration signals (repeated escalation keywords, all-caps, rapid short messages, or the same unresolved intent repeated more than twice) and automatically escalate to a human agent or offer an explicit 'talk to a person' option, rather than continuing the bot loop until the user manually finds an escape hatch.",
+        "whyItMatters": "A bot that fails to recognize clear frustration signals and keeps looping is a leading driver of support-channel abandonment and negative sentiment, actively making a bad experience worse by trapping a frustrated user instead of routing them to someone who can actually resolve it.",
+        "realWorldExample": "This is a well-established conversational-AI design pattern (sentiment/intent-repetition-based escalation triggers) used by mature bot platforms specifically because unresolved bot loops measurably correlate with higher support churn and lower CSAT scores than earlier, proactive human handoff."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 72, "maxUnresolvedCritical": 0 },
+    "xpReward": 290,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 300 }
+  }
+]

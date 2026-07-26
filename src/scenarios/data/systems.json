@@ -1,0 +1,733 @@
+[
+  {
+    "id": "realtime-collaborative-editing",
+    "title": "Real-Time Collaborative Editing",
+    "domain": "Real-Time Collaboration",
+    "difficulty": "systems",
+    "description": "Design the collaborative editing system for a Google-Docs-style app where multiple users type in the same document simultaneously. You must decide how concurrent edits merge, how presence is shown, and what happens when the network misbehaves or permissions change mid-session.",
+    "requiredConcepts": [
+      "Operational Transformation (OT)",
+      "CRDTs",
+      "Presence/ephemeral state channels",
+      "Vector clocks / causal ordering",
+      "Offline sync & reconciliation"
+    ],
+    "learningGoals": [
+      "Explain the tradeoffs between OT and CRDT-based conflict resolution for concurrent text edits",
+      "Design presence indicators that degrade gracefully on disconnect",
+      "Separate ephemeral state (cursors) from durable document state (content ops) in the sync architecture",
+      "Handle permission changes and malicious clients without corrupting the shared document for all users",
+      "Design undo/redo semantics that are safe in a multi-user editing context"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "collab-concurrent-edit-conflict",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "critical",
+        "description": "Two users edit the same paragraph within milliseconds of each other — one inserts a word mid-sentence while the other deletes the sentence entirely — and both clients must converge on an identical final document state without a central lock.",
+        "idealResponse": "Use a CRDT (e.g., a sequence CRDT like RGA or Logoot) or server-mediated Operational Transformation so every op carries enough position/causality metadata (unique ids per character/run plus a Lamport or vector clock) that concurrent ops commute and all replicas converge deterministically, instead of naive 'last write wins' on the whole paragraph which silently discards one user's keystrokes.",
+        "whyItMatters": "Without deterministic convergence, users experience silent data loss — content they typed simply vanishes with no error, which for text used in contracts, code, or shared specs erodes trust in the product entirely and is very hard to detect after the fact.",
+        "realWorldExample": "This mirrors the documented architecture choice behind tools like Google Docs (OT-based) versus Figma/Notion-style CRDT approaches; both are established solutions to the same formal problem of convergent concurrent editing described in the CRDT and OT academic literature."
+      },
+      {
+        "id": "collab-offline-reconciliation",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "A user goes offline for 20 minutes, keeps typing locally, and reconnects to find the document has diverged significantly — other collaborators deleted the section they were editing.",
+        "idealResponse": "Buffer local ops in an append-only local log tagged with a version vector representing the client's last-known server state; on reconnect, replay/rebase the buffered ops against the server's op history using the same OT/CRDT merge function used for live edits, and use tombstones (rather than hard deletes) for removed content so offline inserts targeting deleted text still have a well-defined anchor point instead of throwing or silently dropping.",
+        "whyItMatters": "Poor offline reconciliation is one of the most common causes of catastrophic content loss in collaborative apps; a user who was offline and 'trusted' the app to sync loses work with no recovery path, which is a severe trust breach especially for long-form or professional documents.",
+        "realWorldExample": "This is the standard problem version vectors and tombstones are built to solve in distributed systems and is the same class of problem addressed by CRDT libraries used in offline-first apps."
+      },
+      {
+        "id": "collab-presence-channel-scaling",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "moderate",
+        "description": "As a document scales to 30+ simultaneous viewers, broadcasting every cursor/selection movement to every client over the same channel as document content ops starts to visibly lag typing.",
+        "idealResponse": "Route ephemeral presence data (cursor position, selection range, 'user is typing') over a separate, unordered, best-effort pub/sub channel (e.g., a WebSocket topic distinct from the document op stream) with client-side throttling/debouncing of cursor broadcasts (e.g., max ~10-20 updates/sec per user), while keeping the durable op stream strictly ordered and lossless.",
+        "whyItMatters": "Conflating high-frequency ephemeral state with the durable, order-sensitive document op log either slows down real content sync (bad UX for everyone) or forces the durable log to retain noisy ephemeral data it doesn't need, bloating storage and replay time.",
+        "realWorldExample": "This separation of an ephemeral presence/awareness channel from the durable CRDT document channel is a well-established pattern in real-time collaboration frameworks (e.g., the 'awareness' protocol pattern used alongside CRDT sync protocols like Yjs)."
+      },
+      {
+        "id": "collab-stale-presence-ghosts",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "A user's laptop sleeps or their network drops without a clean disconnect event; their cursor and 'editing' highlight remain frozen in the document, confusing collaborators who think that section is still actively being edited by someone.",
+        "idealResponse": "Presence indicators must be driven by a heartbeat with a short TTL (e.g., server expires presence if no heartbeat in 10-15 seconds) rather than relying on a clean disconnect signal, and the UI should visually fade/gray out a cursor once its heartbeat lapses before removing it, so collaborators get a 'this user may have gone idle' signal rather than an abrupt disappearance or a stuck ghost cursor.",
+        "whyItMatters": "Stale presence indicators cause collaborators to avoid editing a section they believe is actively occupied, or conversely to barge in on someone who is actually still there, either of which undermines the core value proposition of showing 'who is where' in real time.",
+        "realWorldExample": "TTL/heartbeat-expiring presence is the standard mechanism in ephemeral awareness protocols used by collaborative editors, functionally similar to presence heartbeats in chat/status systems."
+      },
+      {
+        "id": "collab-conflict-resolution-ui",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "Two users simultaneously rename the same file or edit a structured field (like a table header) where a merge can't be done character-by-character without producing nonsense — e.g., one renames 'Q3 Report' to 'Q3 Report Final' and the other to 'Q3 Report v2' at the same instant.",
+        "idealResponse": "For fields where character-level CRDT merge would produce a nonsensical hybrid, detect the semantic conflict server-side and surface an explicit lightweight conflict-resolution affordance (e.g., 'Alex also renamed this — keep yours / keep theirs / keep both') rather than silently picking one via last-write-wins or algorithmically splicing two unrelated strings together.",
+        "whyItMatters": "Silently splicing incompatible edits (e.g., producing 'Q3 Repov2ort Final') produces corrupted, embarrassing output that damages trust more than an occasional explicit conflict prompt would.",
+        "realWorldExample": "This mirrors why version control systems fall back to explicit merge-conflict markers for certain changes instead of always attempting automatic three-way merge — some edits are structurally incompatible and need human resolution."
+      },
+      {
+        "id": "collab-midsession-permission-revoke",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "critical",
+        "description": "A document owner revokes a collaborator's edit access while that collaborator has unsynced local keystrokes in flight (e.g., downgrading them from Editor to Viewer, or removing them entirely).",
+        "idealResponse": "The permission change must be enforced at the server op-acceptance layer (reject/drop any further ops from that session token immediately), while the client gracefully detects the 403/permission-denied response, preserves the user's in-flight unsynced text in a local 'could not save' recovery buffer they can copy out, and downgrades the UI to read-only rather than silently discarding their draft or, worse, still accepting and applying their ops after revocation.",
+        "whyItMatters": "If enforcement only happens client-side, a revoked user can keep editing a document they should no longer have access to (a real security/authorization gap); if enforcement happens but the user's local draft is destroyed with no warning, that's a severe, unrecoverable data-loss and trust incident.",
+        "realWorldExample": "This reflects the general access-control principle that authorization must be enforced server-side at the point of write acceptance, not just hidden client-side in the UI — the same principle underlying broken access control findings in security reviews of collaborative SaaS products."
+      },
+      {
+        "id": "collab-free-tier-collaborator-cap",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A free-tier document hits its plan's collaborator limit (e.g., 3 simultaneous editors) and a 4th person tries to join and start typing.",
+        "idealResponse": "The 4th joiner should be admitted in read-only/view mode with a clear, non-blocking upsell message ('Upgrade to add more editors') rather than being silently blocked from opening the document at all, or — worse — being allowed to edit and then having their contributions rejected/lost after the fact.",
+        "whyItMatters": "A hard, confusing block at the door creates a broken first impression and support tickets, while silently accepting then discarding a blocked user's edits risks the same kind of data loss as the permission-revocation case, just triggered by a billing rule instead of an admin action.",
+        "realWorldExample": "This graceful-degradation-to-read-only pattern for exceeding a plan limit is standard practice in freemium collaboration tools' seat/collaborator caps."
+      },
+      {
+        "id": "collab-per-user-undo-scope",
+        "category": "UX",
+        "pieceType": "knight",
+        "severity": "severe",
+        "description": "In a multi-user document, User A presses Ctrl+Z expecting to undo their own last change, but a naive global undo stack instead undoes User B's most recent edit (which happened to be the last operation applied server-side), silently reverting someone else's work without their knowledge.",
+        "idealResponse": "Implement per-user undo scoping: each client maintains its own undo stack of only its own ops, and 'undo' is implemented as generating a new compensating op (inverse of the user's own last op, rebased against whatever concurrent ops have since landed) rather than literally rewinding shared server state — so undo never reverts another collaborator's contribution.",
+        "whyItMatters": "A shared/global undo stack in a multi-user context is one of the most common naive mistakes in real-time editors; it causes one user's routine keyboard shortcut to invisibly destroy another user's work, which is confusing, hard to diagnose, and erodes trust fast.",
+        "realWorldExample": "Per-user local undo implemented as an inverse-op rebased against the CRDT/OT history is the documented approach used by production collaborative editors (e.g., Figma's engineering write-ups on multiplayer undo) precisely to avoid this class of bug."
+      },
+      {
+        "id": "collab-bulk-paste-op-flood",
+        "category": "Engineering",
+        "pieceType": "knight",
+        "severity": "moderate",
+        "description": "A user pastes a 10,000-word document into the shared doc, generating thousands of individual character-insert operations that flood the op stream and cause every other collaborator's client to visibly stutter as it processes and re-renders each incremental op.",
+        "idealResponse": "Detect bulk input (paste, import, find-and-replace-all) client-side and coalesce it into a single batched op (or a small number of chunked ops) carrying the full inserted range atomically, rather than emitting one op per character; the CRDT/OT model should support block inserts as first-class operations, not just single-character ones.",
+        "whyItMatters": "Without batching, large legitimate operations (pastes, imports, bulk formatting) degrade real-time performance for every connected collaborator, and can also blow up the size and replay cost of the durable op history for a single logical action.",
+        "realWorldExample": "Op coalescing/batching for bulk changes is a standard optimization in production OT/CRDT engines, analogous to how git squashes many file writes into one atomic commit rather than journaling every byte written."
+      },
+      {
+        "id": "collab-screen-reader-live-region-flood",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "A screen reader user has the document open while three sighted collaborators type simultaneously elsewhere in the doc; if every remote insertion is announced via an ARIA live region, the screen reader user hears a constant stream of 'user inserted a character' announcements that make the document unusable.",
+        "idealResponse": "Use a polite, throttled/summarized ARIA live region that batches remote changes into periodic, meaningful summaries (e.g., 'Alex added 2 sentences in the Introduction section' every few seconds) rather than announcing every keystroke, and let the user opt into a more or less verbose live-collaboration announcement mode.",
+        "whyItMatters": "Unthrottled live-region announcements are a well-known way to make an otherwise accessible app completely unusable for screen reader users, effectively excluding them from real-time collaboration entirely.",
+        "realWorldExample": "This follows WAI-ARIA authoring practices guidance on using 'polite' live regions with debounced, summarized updates rather than raw per-event announcements for high-frequency dynamic content."
+      },
+      {
+        "id": "collab-malicious-op-injection",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "critical",
+        "description": "A compromised or modified client sends a malformed or out-of-schema operation directly to the sync server (bypassing the official editor UI) attempting to corrupt the shared document state for every connected collaborator, or to inject content outside their permission scope.",
+        "idealResponse": "The server must treat every incoming op as untrusted input: validate it against the document's op schema and the sending session's current permission scope before applying or rebroadcasting it, reject and log anything invalid, and never trust a client to have correctly encoded 'valid by construction' ops just because the official client normally would.",
+        "whyItMatters": "If the server passively relays whatever ops clients send without validation, a single malicious or buggy client can corrupt the document for every collaborator simultaneously — turning a single-account compromise into a shared-document-wide incident.",
+        "realWorldExample": "This is the same server-side input validation principle underlying secure API design generally — never trust client-side enforcement alone — applied specifically to the op-acceptance boundary of a real-time sync server."
+      },
+      {
+        "id": "collab-clock-skew-causal-order",
+        "category": "Engineering",
+        "pieceType": "pawn",
+        "severity": "severe",
+        "description": "Two collaborators' machines have clocks skewed by several minutes; if the system orders concurrent edits or displays 'last edited by' timestamps using each client's wall-clock time, edits can appear to happen in the wrong causal order or attribution can look wrong ('edited by Alex' shown after Bob's later edit).",
+        "idealResponse": "Use logical clocks (Lamport timestamps or vector clocks) generated and incremented by the server (or agreed via the sync protocol) to establish a canonical causal order for merge purposes, independent of any client's local wall-clock time; wall-clock timestamps can still be shown for human display but must never drive merge/ordering logic.",
+        "whyItMatters": "Relying on client wall-clock time for causal ordering is a subtle bug that only manifests under clock skew or clients in different timezones with unsynced system clocks, and can cause edits to merge in an order that doesn't match what actually happened, producing confusing or incorrect final document state.",
+        "realWorldExample": "This is precisely the problem logical clocks (Lamport's original formalization of 'Time, Clocks, and the Ordering of Events') were designed to solve, and is standard practice in distributed systems that can't assume synchronized physical clocks across nodes."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 75, "maxUnresolvedCritical": 0 },
+    "xpReward": 360,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 2200 }
+  },
+  {
+    "id": "marketplace-dispute-resolution",
+    "title": "Marketplace Two-Sided Dispute Resolution",
+    "domain": "Marketplace & Trust",
+    "difficulty": "systems",
+    "description": "Design the dispute-resolution system for a two-sided marketplace where buyers and sellers transact through platform-held escrow. You must decide how funds are held and released, how evidence is collected fairly from both sides, and how the platform detects abuse without punishing legitimate high-volume sellers.",
+    "requiredConcepts": [
+      "Escrow fund holding & release",
+      "Chargeback vs platform dispute reconciliation",
+      "Idempotent payment operations",
+      "Seller dispute-rate thresholds",
+      "Evidence-based adjudication"
+    ],
+    "learningGoals": [
+      "Design escrow release logic that safely handles disputes, chargebacks, and delivery confirmation windows",
+      "Reconcile platform-level disputes with external card-network chargebacks to avoid double-paying losses",
+      "Design a fair, structured evidence-submission flow for both parties",
+      "Set seller suspension thresholds based on statistically sound rate metrics, not raw counts",
+      "Detect cross-transaction abuse patterns rather than evaluating disputes in isolation"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "dispute-escrow-release-timing",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "critical",
+        "description": "Funds for a purchase must be held in escrow past delivery confirmation to cover the buyer's dispute window, but the release job must not be triggered twice by a retried cron run or a duplicate webhook delivery, which would pay the seller twice from the same escrowed funds.",
+        "idealResponse": "Model escrow release as a state machine (held -> pending_release -> released) with the release operation guarded by an idempotency key tied to the order id, so a retried job or duplicate webhook is a no-op if that order has already transitioned to 'released'; release should only fire after both (a) delivery confirmation and (b) the dispute window (e.g., 48-72 hours, or longer for physical goods with longer transit) have elapsed with no open dispute.",
+        "whyItMatters": "A non-idempotent release job is a direct path to double-paying sellers out of the platform's own funds, a financial bug that can silently drain revenue at scale, while releasing too early undermines the entire buyer-protection value proposition of escrow.",
+        "realWorldExample": "This is the same idempotency-key pattern used broadly in payment APIs (e.g., Stripe's Idempotency-Key header) to make retried financial operations safe, applied here to the escrow release step specifically."
+      },
+      {
+        "id": "dispute-chargeback-platform-reconciliation",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "A buyer opens a platform dispute, but before it resolves, they also file a chargeback directly with their card issuer (a common overlap since buyers often don't realize the two are different, competing channels).",
+        "idealResponse": "The moment a chargeback notification arrives from the payment processor, the platform must immediately freeze/reverse any pending or in-progress platform-level escrow release for that transaction to avoid paying the seller from escrow while simultaneously losing the funds to the chargeback (a double loss), and must reconcile the two dispute records into one so support isn't running two contradictory resolution processes in parallel.",
+        "whyItMatters": "Failing to link chargebacks to open platform disputes exposes the platform to double-paying losses (once via chargeback loss, once via escrow release) and creates contradictory outcomes where the seller is told they won the platform dispute while the platform simultaneously eats a chargeback loss.",
+        "realWorldExample": "This mirrors standard payment-processor guidance on chargeback handling, where processors explicitly instruct merchants/platforms to reconcile any internal dispute/refund process against chargeback status to avoid duplicate financial exposure."
+      },
+      {
+        "id": "dispute-refund-idempotency-key",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "moderate",
+        "description": "A support agent or automated resolution engine issues a refund, but the API call times out on the client side; the agent (or an automatic retry) resubmits the same refund request, risking a second refund for the same dispute.",
+        "idealResponse": "Every refund/payout mutation in the dispute-resolution flow must be submitted with a client-generated idempotency key scoped to that specific resolution action, so the payment provider or internal ledger recognizes a retried request with the same key as a duplicate and returns the original result rather than executing the refund again.",
+        "whyItMatters": "Without idempotency keys, ordinary network flakiness during a routine support action can directly cause duplicate refunds, a silent financial loss that's easy to miss because each individual refund looks legitimate in isolation.",
+        "realWorldExample": "This is the standard idempotency-key pattern documented by major payment APIs specifically to make retried monetary operations safe under network failure."
+      },
+      {
+        "id": "dispute-evidence-asymmetric-disclosure",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "Both buyer and seller submit evidence (photos, messages, tracking numbers) during a dispute, but the platform must decide what each party can see of the other's submission — e.g., a seller's internal fraud-flagging notes shouldn't be shown to the buyer, while photo evidence of item condition generally should be shared to keep the process feeling fair.",
+        "idealResponse": "Structure evidence submission into typed categories (e.g., 'item photos', 'shipping proof', 'communication log', 'internal notes to platform reviewer only') with explicit visibility rules per category enforced server-side, rather than a single free-text box whose contents get either fully shared or fully hidden by a blanket rule; both parties should see a shared timeline of what's been submitted (without necessarily seeing contents) so neither feels the process is a black box.",
+        "whyItMatters": "Getting disclosure wrong either leaks sensitive internal-only information to the counterparty (a trust and sometimes safety issue) or makes the process feel opaque and unfair to one side, both of which increase dispute escalation rates and support burden.",
+        "realWorldExample": "This structured-evidence-with-per-field-visibility approach mirrors how established marketplace dispute processes (e.g., payment network dispute/representment workflows) separate merchant-only documentation from information shared with the cardholder."
+      },
+      {
+        "id": "dispute-status-timeline-sla",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A buyer and seller are both waiting on a dispute, unsure whether the ball is in their court or the platform's, leading to frustrated support contacts asking 'what's happening with my case.'",
+        "idealResponse": "Show both parties a shared status timeline with an explicit 'action needed from: buyer / seller / platform' state and a visible SLA countdown (e.g., 'seller has 3 days to respond before this resolves in buyer's favor by default'), so stalling by either party has visible consequences and neither side has to guess.",
+        "whyItMatters": "Ambiguous dispute status is one of the top drivers of support-ticket volume and user frustration in marketplace trust systems; making the countdown and required-actor explicit reduces both support load and perceived unfairness.",
+        "realWorldExample": "This explicit deadline-with-default-outcome pattern mirrors how card-network dispute/representment processes work — each stage has a defined response deadline after which the case defaults to a specific outcome if a party doesn't respond."
+      },
+      {
+        "id": "dispute-seller-rate-threshold",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "critical",
+        "description": "A seller suspension policy triggers automatically once a seller crosses a raw count of disputes (e.g., '10 disputes triggers suspension'), which unfairly flags a high-volume seller doing 5,000 transactions/month at a healthy 0.2% dispute rate while missing a low-volume seller doing 15 transactions with an 8 dispute rate.",
+        "idealResponse": "Base suspension/review thresholds on a dispute rate relative to transaction volume over a rolling window (e.g., disputes per 100 orders in the trailing 30/90 days), with a minimum transaction-volume floor before the rate is considered statistically meaningful, rather than a raw count — and apply escalating tiers (warning -> review -> temporary hold -> suspension) rather than a single cliff-edge cutoff.",
+        "whyItMatters": "A raw-count threshold systematically punishes a platform's best, highest-volume sellers while letting genuinely bad low-volume sellers with a worse underlying rate slip through, which is both unfair and bad for the marketplace's supply-side health.",
+        "realWorldExample": "This mirrors why fraud/quality scoring systems in mature marketplaces and payment networks use rate-based metrics with minimum-volume floors, analogous to card-network 'excessive chargeback' program thresholds defined as a chargeback-to-transaction ratio above a minimum transaction count, not a raw chargeback count."
+      },
+      {
+        "id": "dispute-partial-refund-rules",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "An item arrives with minor, cosmetic damage that doesn't affect function; the buyer wants some compensation but the seller feels a full refund plus return shipping is disproportionate to the actual defect.",
+        "idealResponse": "Define explicit partial-refund policy tiers (e.g., a documented percentage-based compensation schedule for 'minor cosmetic defect', 'partial functional defect', 'total loss/not as described') that the resolution flow (whether an automated engine or human agent) applies consistently, with photo evidence required to support the claimed defect tier, rather than leaving each case to unstructured ad hoc negotiation.",
+        "whyItMatters": "Unstructured, case-by-case partial-refund decisions produce inconsistent outcomes for similar situations, which sellers and buyers both notice over time and perceive as unfair or arbitrary, damaging trust in the platform's adjudication.",
+        "realWorldExample": "This tiered-compensation-schedule approach mirrors how established marketplaces and insurance-adjacent claims processes define standard remedy tiers for different severities of item-condition disputes rather than adjudicating every case from scratch."
+      },
+      {
+        "id": "dispute-cross-transaction-buyer-abuse",
+        "category": "Engineering",
+        "pieceType": "knight",
+        "severity": "severe",
+        "description": "A single buyer files 'item not received' or 'not as described' disputes across many different sellers over time, each individually plausible and within normal-looking limits, but the pattern across their full transaction history reveals serial abuse of buyer-protection policy.",
+        "idealResponse": "Build cross-transaction anomaly detection that looks at a buyer's dispute rate and pattern across their entire history and across sellers (not just whether any single dispute looks suspicious in isolation), flagging buyers whose dispute rate significantly exceeds the platform-wide baseline for accounts of similar tenure/order volume for manual review or automatic evidence-weighting adjustments (e.g., requiring stronger proof-of-non-delivery before granting future refunds to that buyer).",
+        "whyItMatters": "Per-transaction-only fraud review is blind to abuse patterns that only become visible in aggregate, letting serial bad-faith buyers extract repeated refunds across many unrelated sellers while every individual case looks unremarkable, which quietly costs the platform and honest sellers real money.",
+        "realWorldExample": "This is the same class of solution as cross-account/cross-transaction fraud graph analysis used broadly in payments and marketplace trust-and-safety systems, where the signal only emerges when linking transactions across the buyer's full history rather than scoring each transaction independently."
+      },
+      {
+        "id": "dispute-return-tracking-gate",
+        "category": "Engineering",
+        "pieceType": "knight",
+        "severity": "moderate",
+        "description": "A dispute resolution requires the buyer to physically return an item before a refund is issued, but if the platform simply trusts the buyer's self-reported 'I shipped it back' claim to release the refund, it creates an obvious exploit where buyers claim to return items they never actually ship.",
+        "idealResponse": "Gate the refund/escrow release on an actual carrier tracking number showing delivery confirmation back to the seller (or a designated returns center), not on the buyer's self-report, with a defined fallback (e.g., platform-subsidized prepaid return label so tracking is guaranteed to exist) rather than asking buyers to arrange and self-report their own return shipping.",
+        "whyItMatters": "Trusting self-reported return shipping status creates a straightforward abuse vector where buyers get refunded without actually returning the item, directly costing sellers inventory and the platform trust and payout losses.",
+        "realWorldExample": "Requiring carrier tracking confirmation before releasing a return-triggered refund is standard practice in mature marketplace return/refund policies precisely to close this self-report gap."
+      },
+      {
+        "id": "dispute-plain-language-notices",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "Dispute status notifications and resolution emails are written in dense legal/policy language ('per Section 4.2(b) of the Buyer Protection Policy...'), which is hard to parse quickly for a user who is often already stressed about money or a bad transaction, and can be a genuine barrier for users with cognitive disabilities or limited literacy in the notice's language.",
+        "idealResponse": "Write dispute communications in plain language with a clear 'what this means for you' and 'what you need to do next, by when' summary up front, reserving formal policy citations to a secondary/expandable section, and ensure the notice itself (email and in-app) meets basic readability and screen-reader/keyboard-navigation standards.",
+        "whyItMatters": "Users under the stress of an active financial dispute are least equipped to parse legalese; unclear notices cause missed deadlines (defaulting cases against the confused party) and a spike in avoidable support contacts.",
+        "realWorldExample": "This follows plain-language and WCAG readability guidance applied specifically to time-sensitive legal/financial notices, a practice increasingly expected in consumer protection communications generally."
+      },
+      {
+        "id": "dispute-evidence-exif-leak",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "critical",
+        "description": "Buyers and sellers upload photos as dispute evidence (e.g., photos of a damaged item, or of a shipping label); if those images are stored and displayed with original EXIF metadata intact, embedded GPS coordinates or device identifiers can leak one party's home address or device info to an otherwise-anonymous counterparty.",
+        "idealResponse": "Strip EXIF metadata (GPS coordinates, device serial/identifier fields, precise timestamps) from all user-uploaded dispute evidence images server-side at ingestion, before storage or display to the other party, keeping only the visual content needed for adjudication.",
+        "whyItMatters": "Failing to strip EXIF data turns a routine evidence-upload feature into an unintended location/identity disclosure between two parties who are often meant to remain pseudonymous to each other, a real privacy and potentially physical-safety exposure.",
+        "realWorldExample": "EXIF-stripping on user-uploaded images is standard practice for any platform handling photos between parties who don't otherwise share contact/location info, precisely because EXIF GPS tags are a well-documented metadata leakage vector."
+      },
+      {
+        "id": "dispute-cross-border-jurisdiction",
+        "category": "Business",
+        "pieceType": "pawn",
+        "severity": "severe",
+        "description": "A dispute involves a buyer in the EU and a seller in the US (or vice versa); consumer-protection minimums differ (e.g., EU rules mandating withdrawal/return windows for distance sales) and currency conversion timing affects the exact refund amount, but the resolution engine applies a single default policy regardless of either party's jurisdiction.",
+        "idealResponse": "Determine applicable consumer-protection minimums based on the buyer's residency/jurisdiction (not just the seller's home market or where the company is incorporated), apply whichever is more buyer-protective where local law sets a floor the platform's default policy must not undercut, and lock in the refund's currency conversion rate/amount policy explicitly (e.g., refund at original transaction FX rate, not the rate at refund time) rather than leaving it implicit.",
+        "whyItMatters": "A one-size-fits-all policy that ignores jurisdiction-specific legal minimums exposes the platform to non-compliance with binding consumer-protection law in the buyer's jurisdiction, and an undefined FX-rate policy creates real, disputed financial discrepancies between the amount charged and the amount refunded.",
+        "realWorldExample": "This mirrors why global marketplaces maintain jurisdiction-specific policy overlays on top of a base dispute-resolution engine, driven by regulations like the EU's distance-selling consumer rights framework, which set minimums that a platform's default global policy cannot legally undercut for in-scope transactions."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 75, "maxUnresolvedCritical": 0 },
+    "xpReward": 380,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 2400 }
+  },
+  {
+    "id": "feature-flag-progressive-rollout",
+    "title": "Feature Flag Progressive Rollout",
+    "domain": "Release Engineering",
+    "difficulty": "systems",
+    "description": "Design the rollout system for shipping a risky change to production behind a feature flag, rolling out gradually by percentage while monitoring for regressions, with the ability to automatically or manually roll back before most users are affected.",
+    "requiredConcepts": [
+      "Canary rollout percentages",
+      "Automatic rollback on SLO breach",
+      "Consistent hashing for bucket assignment",
+      "Flag targeting precedence",
+      "Flag dependency management",
+      "Flag lifecycle/cleanup"
+    ],
+    "learningGoals": [
+      "Design an automatic rollback trigger tied to real error-rate/latency SLOs rather than manual monitoring alone",
+      "Ensure a user's flag state stays stable within a session using consistent hashing rather than random per-request assignment",
+      "Resolve conflicts between overlapping targeting rules deterministically",
+      "Account for flag interdependencies and infrastructure prerequisites in rollout sequencing",
+      "Treat accessibility and security review as rollout gates, not just error-rate metrics"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "flag-auto-rollback-slo-trigger",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "critical",
+        "description": "A canary rollout at 5% starts elevating the 5xx error rate and p99 latency for the exposed cohort, but the change isn't obviously broken enough for an on-call engineer to notice within the critical early window before the percentage auto-increments further.",
+        "idealResponse": "Wire the rollout system directly to real-time SLO dashboards so that a statistically significant error-rate or latency regression in the flagged cohort (compared to the control cohort, over a defined evaluation window long enough to avoid reacting to a single noisy spike, e.g., a sustained breach over 2-5 minutes) automatically halts further percentage increases and reverts the flag to 0% without waiting for a human to notice and act.",
+        "whyItMatters": "Manual-only monitoring during a rollout has a human-reaction-time gap during which a bad change keeps getting exposed to more users; automatic rollback tied to SLO breach is what actually bounds the blast radius of a bad deploy, which is the entire point of progressive rollout.",
+        "realWorldExample": "This is standard practice in mature release-engineering systems: automated canary analysis (comparing canary vs. baseline error rate/latency) that halts or reverts a rollout on SLO regression, the same principle behind automated canary analysis used in progressive delivery pipelines."
+      },
+      {
+        "id": "flag-service-single-point-of-failure",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "The feature-flag evaluation service itself has an outage or elevated latency; every client application calling it to decide which UI/behavior to show now either blocks waiting for a response or throws errors evaluating flags, effectively taking down the whole product over a flag-service blip.",
+        "idealResponse": "Clients should cache the last-known-good flag evaluation locally (in memory or local storage) and fail open to that cached state — serving stale-but-valid flag values — when the flag service is unreachable or slow, rather than blocking page render or defaulting every flag to off/on uniformly; the flag service itself should be architected for high availability independent of the core application's critical path.",
+        "whyItMatters": "A feature-flag system is meant to reduce risk, but if it becomes a hard dependency with no graceful degradation, an outage in the flag service itself becomes a full-product outage, which is a severe irony and a major availability risk given how central flag checks become in modern codebases.",
+        "realWorldExample": "Stale-while-revalidate style caching with fail-open-to-last-known-good is the standard resilience pattern recommended by feature-flag platform vendors specifically to avoid the flag service becoming a single point of failure for the entire application."
+      },
+      {
+        "id": "flag-targeting-precedence-conflict",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "moderate",
+        "description": "A user matches two overlapping targeting segments with contradictory flag values assigned — e.g., 'internal employees' segment says flag on, 'legacy free-tier users' segment says flag off — and it's ambiguous which one should win.",
+        "idealResponse": "Define an explicit, documented rule precedence/priority order for targeting rules (e.g., most-specific-segment-wins, or an explicit numeric priority field configured per rule) evaluated deterministically and consistently across all evaluation paths (server-side and client-side SDKs), rather than relying on undefined behavior like 'whichever rule happens to be evaluated last in the list.'",
+        "whyItMatters": "Undefined rule precedence produces flag evaluation that differs depending on rule ordering that engineers may reorder without realizing it changes behavior, causing confusing, hard-to-reproduce bugs where a user's experience unexpectedly flips depending on unrelated configuration changes.",
+        "realWorldExample": "Explicit rule-priority ordering (rather than implicit last-rule-wins) is how mature feature-flagging platforms model targeting rule evaluation specifically to keep behavior deterministic and auditable."
+      },
+      {
+        "id": "flag-session-flip-mid-task",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "A percentage-based rollout re-evaluates on every request rather than being sticky per user, so a user's flag state (and therefore UI layout or available features) can flip mid-session — e.g., they start a checkout flow with the new layout and the page reloads into the old layout halfway through.",
+        "idealResponse": "Assign users to rollout buckets using a consistent hash of a stable identifier (e.g., user id) mod 100 compared against the current rollout percentage, so the same user always evaluates to the same bucket for a given flag regardless of how many times or when they're evaluated within a session (and ideally across sessions, until the flag is fully resolved or removed) — never re-randomize per request.",
+        "whyItMatters": "A flag state flipping mid-task is jarring and can actively break in-progress user flows (like checkout), and undermines the validity of any A/B experiment metrics riding on the same flag since the same user contributes inconsistent data to both variants.",
+        "realWorldExample": "Consistent hashing on a stable user identifier for bucket assignment is the standard method used by feature-flagging and experimentation platforms specifically to guarantee sticky, session-stable variant assignment."
+      },
+      {
+        "id": "flag-internal-stakeholder-comms",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "Support and customer-success teams get blindsided by user tickets about a 'new' feature they've never heard of because a rollout percentage was bumped without any internal notification, leaving them unable to help confused users or explain the change.",
+        "idealResponse": "Tie rollout percentage changes (especially crossing meaningful thresholds like first exposure, 50%, 100%) to an automatic internal changelog/notification to relevant stakeholder channels (support, success, marketing) describing what the flag does and what a user might report, treating internal communication as part of the rollout process itself rather than an afterthought.",
+        "whyItMatters": "Support teams caught flat-footed by an unannounced rollout give inconsistent or wrong answers to users, generating avoidable escalations and making the company look internally disorganized to the very users experiencing the new feature.",
+        "realWorldExample": "Automated rollout-change notifications to internal stakeholder channels are a common release-engineering practice specifically to keep customer-facing teams in sync with what percentage of users are seeing which experience at any given time."
+      },
+      {
+        "id": "flag-kill-switch-inflight-transaction",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "critical",
+        "description": "A flag gating a new checkout/pricing flow gets an emergency kill-switch rollback triggered mid-incident, but some users are actively mid-transaction inside the new flow at that exact moment; killing the flag for them mid-transaction (e.g., switching them to an old checkout UI with a half-completed cart state) can corrupt their order or cause a failed/duplicate charge.",
+        "idealResponse": "Distinguish 'stop assigning new sessions to this flag' from 'yank it out from under sessions already inside the flagged flow' — a kill switch for a monetization-critical funnel should, by default, only apply to new sessions/transactions, while allowing in-flight transactions already committed to a variant to complete on that variant (with the option for a harder, immediate kill for security-critical issues where correctness must override completion).",
+        "whyItMatters": "Yanking a flag mid-transaction on a payment/checkout flow can produce corrupted order state, duplicate charges, or failed payments for users who did nothing wrong, which is a direct revenue and trust hit precisely because it strikes users at the most sensitive point of their interaction with the product.",
+        "realWorldExample": "This session-grandfathering approach — new traffic gets the rollback, in-flight sessions complete on their assigned variant — is standard practice for kill switches on payment-adjacent flows in mature release engineering, distinguishing an urgent full kill (for security incidents) from a graceful kill (for quality regressions)."
+      },
+      {
+        "id": "flag-longlived-flag-debt-contracts",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A flag originally meant to be temporary (e.g., 'new-pricing-page-2023') is never cleaned up after full rollout, and two years later it's unclear whether it's safe to remove, especially because certain enterprise customers' contracts explicitly promised a specific feature version tied to that flag's behavior.",
+        "idealResponse": "Require every flag to be created with a defined owner, purpose, and expected lifetime/removal date at creation time, track which flags are 'fully rolled out and safe to delete' vs 'permanent business-rule flags' (e.g., contractual feature-tier gating) in a registry, and periodically surface stale-but-still-checked-in-code flags for owner review rather than letting them silently accumulate as permanent conditional complexity.",
+        "whyItMatters": "Unmanaged flag debt makes the codebase increasingly risky to change (nobody's sure which old flags are load-bearing for a specific enterprise contract vs. safely dead code), and can cause an engineer to accidentally break a contractually-promised feature version for a specific customer when 'cleaning up' what looked like a stale flag.",
+        "realWorldExample": "Flag lifecycle governance (mandatory owner, expiry review, registry of permanent vs. temporary flags) is a standard practice recommended by feature-flag platform vendors and release-engineering teams specifically to prevent flag debt from becoming unmanageable technical and contractual risk."
+      },
+      {
+        "id": "flag-consistent-hash-bucketing",
+        "category": "Engineering",
+        "pieceType": "knight",
+        "severity": "severe",
+        "description": "A naive percentage rollout implementation assigns each incoming request to a variant using a fresh random number per request rather than a stable hash of the user, which both breaks session stickiness and invalidates any A/B test metrics riding on the same assignment, since the same user can be counted in both the control and treatment groups across different requests.",
+        "idealResponse": "Assign variants using a deterministic hash function (e.g., a well-distributed hash like murmurhash) over a stable identifier (user id or device id) combined with the flag's own name/salt (so the same user gets independent, uncorrelated bucket assignments across different flags/experiments rather than always landing in the same percentile bucket for everything), mapped mod 100 against the current rollout threshold.",
+        "whyItMatters": "Random-per-request assignment silently invalidates experiment statistics (same user contributing conflicting data points) and causes the session-flip UX bug simultaneously; using a salted stable hash is the one mechanism that solves both problems at once and is easy to get wrong by engineers who don't realize plain modulo of the user id (without a per-flag salt) also causes correlated bucketing across unrelated experiments.",
+        "realWorldExample": "Salted consistent hashing for variant bucket assignment is the standard, well-documented approach used across production experimentation and feature-flagging platforms specifically to guarantee both stickiness and statistical independence across concurrent experiments."
+      },
+      {
+        "id": "flag-dogfood-cohort-bias",
+        "category": "Engineering",
+        "pieceType": "knight",
+        "severity": "moderate",
+        "description": "A rollout is canaried first to internal employees ('dogfooding') before external users, but employees are disproportionately power users on fast corporate networks with different usage patterns than the broader customer base, so clean metrics from the internal canary give false confidence that masks regressions that only appear for the real external population.",
+        "idealResponse": "Treat the internal dogfood cohort as a smoke test for catastrophic bugs only, not as statistically meaningful evidence of real-world error rates or UX quality; require a genuinely representative external canary segment (e.g., a random 1-5% slice of real production traffic across device types, network conditions, and usage patterns) before trusting rollout metrics enough to progress the percentage significantly.",
+        "whyItMatters": "Treating a non-representative internal cohort's clean metrics as sufficient evidence to accelerate rollout can let real regressions (that only show up on lower-end devices, poor networks, or non-technical usage patterns) reach a much larger population before anyone notices.",
+        "realWorldExample": "This mirrors well-understood sampling-bias pitfalls in progressive delivery practice, where teams explicitly distinguish an internal dogfood smoke-test stage from a statistically representative external canary stage before trusting SLO comparisons."
+      },
+      {
+        "id": "flag-accessibility-gate-before-100pct",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "A new UI component behind a flag passes all error-rate and latency SLOs during canary and proceeds toward 100% rollout, but it was never tested with a screen reader or keyboard-only navigation, and only gets flagged once a large fraction of users are already exposed to it.",
+        "idealResponse": "Add an explicit accessibility check (screen reader pass, keyboard navigation pass, automated axe/WCAG linting) as a required gate in the rollout checklist before a flag can progress past an early canary stage, treating it as a release-blocking criterion alongside error-rate and latency SLOs rather than a separate, optional QA step that can lag behind the rollout schedule.",
+        "whyItMatters": "Error-rate and latency SLOs don't capture accessibility regressions at all, so a purely metrics-driven rollout process can fully ship an inaccessible experience to 100% of users while every automated gate shows green, silently excluding users who rely on assistive technology.",
+        "realWorldExample": "Including accessibility testing as an explicit release gate (not just a pre-launch nice-to-have) is increasingly standard practice in mature release-engineering checklists, analogous to how security review is treated as a mandatory gate rather than optional review."
+      },
+      {
+        "id": "flag-clientside-payload-leak",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "critical",
+        "description": "Feature flag targeting rules and flag names are evaluated and shipped to the client-side JavaScript bundle or exposed in the client's flag-evaluation API response (e.g., a payload listing all flags and their targeting conditions, including ones the current user doesn't have enabled), letting anyone inspect network traffic to discover unreleased feature names, upcoming pricing-tier logic, or internal segment definitions.",
+        "idealResponse": "Perform flag evaluation server-side wherever the flag or its targeting rules are sensitive (unreleased features, pricing logic, security-relevant gating), returning only the resolved boolean/variant value the client needs rather than the full rule set; for client-evaluated flags, minimize the payload to only flags relevant to that client context and strip internal rule metadata (segment names, targeting logic) from any payload that reaches the browser.",
+        "whyItMatters": "Shipping full targeting-rule payloads to the client turns ordinary network-tab inspection into a way to discover unannounced features, competitive pricing strategy, or internal segmentation logic, which is a real confidentiality and competitive-exposure risk beyond just a UX concern.",
+        "realWorldExample": "The distinction between server-side flag evaluation (returning only a resolved value) versus client-side evaluation (requiring payload minimization) is a well-documented security consideration in feature-flag platform architecture guidance, specifically to avoid leaking sensitive targeting logic to end users."
+      },
+      {
+        "id": "flag-dependency-ordering-prereq",
+        "category": "Engineering",
+        "pieceType": "pawn",
+        "severity": "severe",
+        "description": "Flag B (a new UI relying on a new API field) gets enabled for a rollout cohort before Flag A (the backend migration that populates that new API field) has finished its own rollout for the same users, causing Flag B's UI to call an API that returns null/missing data or 500s for that cohort.",
+        "idealResponse": "Model explicit dependency relationships between flags in the rollout system (Flag B declares a hard dependency on Flag A being fully rolled out, or at minimum enabled for the same user, before Flag B can be enabled for that user) and enforce this at evaluation time, rather than relying on release engineers to manually remember and sequence rollout percentages across related flags.",
+        "whyItMatters": "Implicit, undeclared dependencies between flags are invisible in the rollout dashboard until they cause user-facing errors, and are especially easy to hit when two flags are owned by different teams who don't know about each other's rollout schedule.",
+        "realWorldExample": "Explicit flag dependency declarations enforced at evaluation time are a feature offered by mature feature-flagging platforms specifically to prevent this class of prerequisite-ordering bug between interdependent flags."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 70, "maxUnresolvedCritical": 0 },
+    "xpReward": 340,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 2300 }
+  },
+  {
+    "id": "data-export-deletion-request",
+    "title": "Data Export & Deletion Request (GDPR/CCPA)",
+    "domain": "Data Privacy & Compliance",
+    "difficulty": "systems",
+    "description": "Design the self-service data export and account deletion system required to comply with privacy regulations like GDPR and CCPA. You must handle the legal distinctions between access, portability, and erasure requests, propagate deletions to every downstream system, and reconcile erasure obligations against legal retention requirements.",
+    "requiredConcepts": [
+      "GDPR Article 15/17/20 distinctions",
+      "CCPA/CPRA deletion & opt-out of sale",
+      "Legal hold vs erasure conflict",
+      "Deletion propagation to downstream/derived systems",
+      "Identity verification for privacy requests"
+    ],
+    "learningGoals": [
+      "Distinguish access (Art 15), erasure (Art 17), and portability (Art 20) requests and their different legal deadlines/formats",
+      "Design a deletion pipeline that propagates to backups, analytics, ML training data, and sub-processors, not just the primary database",
+      "Reconcile erasure requests against legal retention obligations (AML/KYC, tax law) without over- or under-deleting",
+      "Verify requester identity without creating new account-takeover risk",
+      "Handle jointly-owned/shared data correctly when one party requests deletion"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "privacy-deletion-downstream-propagation",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "critical",
+        "description": "A user submits an account deletion request; the primary user record is soft-deleted in the main database, but the same PII persists untouched in the analytics warehouse, ML training datasets, search index, CRM/support-ticket system, and third-party sub-processors, none of which are covered by the deletion job.",
+        "idealResponse": "Build deletion as an orchestrated pipeline that fans out to every system known to store personal data (maintained via a data inventory/data map), requiring positive confirmation from each downstream system before the deletion request is marked complete; for backups that can't be selectively edited, use crypto-shredding (destroying the encryption key for that user's data, if per-user keys are used) or rely on defined backup-rotation/expiry so undeleted copies age out within a bounded, disclosed period rather than persisting indefinitely.",
+        "whyItMatters": "A deletion that only touches the primary database is not actually compliant erasure under GDPR Article 17 and creates real legal exposure, since regulators and data subjects can and do ask whether data persists in backups, analytics, or vendor systems — 'we deleted the row but kept it everywhere else' is a common and serious compliance failure mode.",
+        "realWorldExample": "This orchestrated-fanout-with-confirmation approach, plus crypto-shredding for otherwise-immutable backups, reflects standard data-engineering practice for implementing GDPR Article 17 erasure across a data map that spans a primary datastore, a data warehouse, and third-party processors."
+      },
+      {
+        "id": "privacy-export-format-and-delivery",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "A data portability request (GDPR Article 20) needs to return the user's data in a genuinely portable format, and for a large account (years of activity, large media library) the export can't be generated synchronously within a request-response cycle, nor should the full dataset be emailed as an attachment.",
+        "idealResponse": "Generate exports asynchronously via a background job queue, producing data in a structured, commonly-used, machine-readable format (JSON or CSV, per Article 20's explicit requirement, not PDF), and deliver via a secure, time-limited signed download URL (e.g., expiring in 24-72 hours) rather than emailing the raw file, with the user notified when it's ready.",
+        "whyItMatters": "Article 20 specifically requires a 'structured, commonly used, machine-readable' format, so a PDF export technically fails the portability requirement even if it contains the same data; emailing large PII exports as plain attachments also creates unnecessary exposure if the recipient's email account is compromised or the email is forwarded/misdelivered.",
+        "realWorldExample": "Async job-queued export generation with signed, expiring download links is the standard architecture pattern for large data-export features generally, and is specifically necessary here to satisfy Article 20's machine-readable-format requirement without insecure delivery."
+      },
+      {
+        "id": "privacy-duplicate-request-idempotency",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "moderate",
+        "description": "A user submits an account-deletion request through the self-service settings page, then also emails support asking the same thing when they don't immediately see confirmation, resulting in two deletion requests entering the pipeline for the same account through two different intake channels.",
+        "idealResponse": "Deduplicate deletion/export requests per-user within an active-request window (checking for an existing in-flight request before creating a new pipeline job) so a duplicate submission through a different channel is recognized as the same underlying request and merged/no-op'd rather than kicking off a second parallel deletion pipeline or sending duplicate confirmation/status emails indefinitely.",
+        "whyItMatters": "Without deduplication, parallel deletion pipelines for the same account can race against each other in ways that are hard to reason about (e.g., one pipeline recreating a record the other just deleted), and duplicate automated confirmation emails erode trust in the system's reliability at exactly the moment a user is anxious about their data.",
+        "realWorldExample": "Request-level deduplication/idempotency for the same logical action submitted through multiple intake channels is a standard defensive pattern in any workflow system that accepts requests from more than one entry point (self-service UI plus support-agent-initiated)."
+      },
+      {
+        "id": "privacy-delete-vs-deactivate-clarity",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "Users frequently conflate 'delete my account' (permanent erasure) with 'deactivate'/'pause my account' (reversible, data retained); a user meaning to just take a break clicks 'delete' and permanently loses everything, or a user wanting genuine erasure clicks 'deactivate' and is surprised their data wasn't actually removed.",
+        "idealResponse": "Present deactivation and deletion as clearly distinct, separately labeled options with plain-language explanations of what each does and does not do (e.g., 'Deactivate: hide your profile, keep your data, reactivate anytime' vs. 'Delete: permanently erase your data after a 30-day grace period, cannot be undone'), require explicit confirmation naming the irreversible action, and implement true deletion with a disclosed grace/undo window (e.g., 30 days) during which the user can cancel before permanent purge begins.",
+        "whyItMatters": "Conflating these two very different actions causes real, irreversible harm (a user permanently loses years of data over a momentary decision to 'take a break') and is precisely the kind of dark-pattern-adjacent ambiguity that regulators scrutinize under consumer-protection and privacy-by-design expectations.",
+        "realWorldExample": "The explicit two-tier deactivate-vs-delete model with a disclosed grace period before permanent purge is standard practice across major consumer platforms' account settings, specifically to prevent accidental irreversible data loss while still allowing genuine erasure requests to complete on a bounded timeline."
+      },
+      {
+        "id": "privacy-request-status-legal-deadline",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A user who submitted an export or deletion request has no visibility into where it stands or when it will actually complete, and doesn't know the specific legally-mandated deadline that applies to their jurisdiction, leading to anxious follow-up support contacts.",
+        "idealResponse": "Show a self-service status view with the specific applicable deadline for the request type and jurisdiction (e.g., GDPR: one month, extendable to three months for complex requests per Article 12(3), with the extension and reason disclosed to the user; CCPA/CPRA: 45 days, extendable by another 45 with notice) and the current pipeline stage, so the user has a concrete, legally-grounded expectation rather than an open-ended wait.",
+        "whyItMatters": "Regulatory deadlines are not optional targets — missing them (or extending without the required disclosure) is itself a compliance violation, and giving users no visibility into a legally-bounded process manufactures unnecessary anxiety and support load for a timeline the platform is already obligated to meet.",
+        "realWorldExample": "Surfacing the specific statutory deadline and any permitted extension with disclosed justification mirrors what GDPR Article 12(3) and CCPA's request-response timelines explicitly require platforms to communicate to the data subject."
+      },
+      {
+        "id": "privacy-legal-hold-vs-erasure",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "critical",
+        "description": "A user requests full account deletion, but some of their data (e.g., financial transaction records) is subject to a separate legal retention obligation under anti-money-laundering (AML/KYC) or tax law requiring retention for a fixed period (commonly 5-7 years) regardless of the user's erasure request.",
+        "idealResponse": "Classify data at the field/record level into 'erasable on request' versus 'subject to a documented legal retention basis' (per GDPR Article 17(3)(b)'s exemption for compliance with a legal obligation), erase everything in the first category while retaining only the minimum necessary fields in the second category for exactly the mandated retention period, restrict access to retained data to the specific compliance purpose it's held for, and make this partial-deletion outcome auditable and disclosed to the user rather than silently keeping more than legally required or silently deleting data the platform is legally obligated to retain.",
+        "whyItMatters": "Getting this wrong in either direction creates real legal exposure: over-deleting destroys records the platform is legally required to retain (exposing it to AML/tax enforcement risk), while under-deleting retains data with no valid legal basis once a valid Article 17 erasure request has been made, which is itself a violation.",
+        "realWorldExample": "This field-level erasable-versus-retained classification against a documented legal basis is the standard approach compliance and privacy engineering teams use to reconcile GDPR Article 17 erasure rights against parallel statutory retention obligations like AML/KYC recordkeeping rules."
+      },
+      {
+        "id": "privacy-optout-sale-vs-delete",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A CCPA-covered user wants their data not sold or shared with ad-tech partners, but does not want their account fully deleted; if the product only offers a single combined 'delete everything' control with no separate opt-out-of-sale/sharing toggle, the user is forced into an all-or-nothing choice the law doesn't require.",
+        "idealResponse": "Offer opt-out-of-sale/sharing (CCPA/CPRA 'Do Not Sell or Share My Personal Information') as a distinct, separately actionable control from account deletion, with its own downstream effect (removing the user from data-sharing pipelines to third parties/ad partners) that doesn't require or trigger full account erasure, and honor it promptly and durably (not resetting on things like cache clears or re-consent prompts).",
+        "whyItMatters": "Conflating a narrower opt-out right with full deletion either forces users into an unnecessary all-or-nothing decision (bad UX and potentially non-compliant, since CCPA grants these as separate rights) or fails to give effect to a valid opt-out request that specifically doesn't ask for deletion.",
+        "realWorldExample": "CCPA/CPRA explicitly define the right to opt out of sale/sharing as separate from the right to delete, and platforms are expected to offer both as independently exercisable controls rather than bundling them into a single action."
+      },
+      {
+        "id": "privacy-identity-verification-stepup",
+        "category": "Engineering",
+        "pieceType": "knight",
+        "severity": "severe",
+        "description": "Handling a deletion or export request requires verifying the requester is actually the account owner (to prevent an attacker from submitting a fraudulent deletion request to sabotage a victim's account, or social-engineering support into exporting someone else's PII), but adding heavy verification friction to every routine account action would be excessive and hurt UX.",
+        "idealResponse": "Apply step-up authentication specifically at the point of a high-consequence privacy action (e.g., require re-entering the current password, or a confirmation link sent to the verified account email, or an additional MFA challenge if enrolled) rather than either requiring no extra verification (vulnerable to session hijacking or a support agent being socially engineered) or requiring heavy verification for every unrelated low-risk action.",
+        "whyItMatters": "Skipping identity re-verification on deletion/export makes account deletion and data exfiltration attractive targets for attackers with a hijacked session or for social-engineering support staff, since these are two of the most damaging actions available on an account precisely because of privacy regulation making them mandatory to support in the first place.",
+        "realWorldExample": "Step-up authentication gating specifically high-consequence actions (rather than uniform friction everywhere) is standard security UX practice, and applying it to privacy-rights actions specifically is a common recommendation in privacy-engineering guidance to prevent abuse of mandatory self-service deletion/export flows."
+      },
+      {
+        "id": "privacy-joint-owned-data-anonymization",
+        "category": "Engineering",
+        "pieceType": "knight",
+        "severity": "moderate",
+        "description": "A user requests full account deletion, but some of their content is jointly relevant to other users — a message in a two-person conversation, comments on someone else's post, a review left on another user's listing — and hard-deleting those records entirely would corrupt the other party's data (e.g., leaving one side of a conversation thread with holes, or destroying a review another user relies on for their reputation history).",
+        "idealResponse": "For jointly-owned or shared records, erase or irreversibly anonymize the requesting user's personally identifying fields (replace their name/profile link with a generic 'deleted user' placeholder, strip any content that is solely theirs and not needed by the counterparty) while preserving the structural integrity of the shared record for the other party, rather than hard-deleting the entire shared row/document.",
+        "whyItMatters": "Naively cascading a hard delete through all foreign-key-linked records can destroy or corrupt other users' legitimate data as a side effect of one person's unrelated deletion request, which is itself a data-integrity and possibly a privacy problem for the unaffected party.",
+        "realWorldExample": "Anonymize-in-place for shared/joint records (rather than cascading hard deletes) is the standard pattern used by platforms handling deletion in any system with user-generated content that references or involves other users, such as messaging threads, comment systems, or peer reviews."
+      },
+      {
+        "id": "privacy-plain-language-forms",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "Data export and deletion request forms and their confirmation emails are written in dense legal terminology that is hard to scan quickly, and the forms/emails aren't verified for screen-reader and keyboard navigability, even though these are often time-sensitive requests users need to act on.",
+        "idealResponse": "Write privacy-request forms and notices in plain language with the key action and deadline stated up front, and ensure the request flow (forms, status pages, confirmation emails) passes standard accessibility checks (keyboard operability, screen-reader labeling, sufficient color contrast) as part of the same release process used for other user-facing flows, not as a separate lower-priority pass.",
+        "whyItMatters": "Privacy-request flows are exactly the kind of low-frequency, high-stakes interaction where inaccessible or confusing design causes real harm — a user who can't parse or navigate the deletion request form is effectively denied a legal right that's supposed to be self-service and readily exercisable.",
+        "realWorldExample": "Applying the same accessibility bar used for core product flows to compliance/legal-request flows follows general WCAG practice and the broader 'ease of exercising rights' expectation found in privacy regulation guidance around self-service data-subject request mechanisms."
+      },
+      {
+        "id": "privacy-export-thirdparty-pii-leak",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "critical",
+        "description": "A user's data export (fulfilling an Article 15/20 request) is generated by joining tables broadly to be thorough, and inadvertently includes other users' personal data commingled with the requester's own — e.g., a shared calendar event export includes the full attendee list with other people's emails, or a shared document export includes other collaborators' names and comments in full.",
+        "idealResponse": "Scope export queries strictly to fields where the requesting user is the data subject, explicitly filtering out or redacting other individuals' personal data from shared/joint records (e.g., exporting 'you were invited to an event by [redacted]' rather than the full attendee list with emails), with the export-generation logic reviewed specifically for this over-broad-join failure mode before shipping.",
+        "whyItMatters": "An export request is supposed to protect the requester's privacy rights, but an over-broad export that leaks third parties' PII into the requester's downloaded file actually creates a privacy violation against those other individuals, ironically caused by the very feature built to fulfill someone else's privacy rights.",
+        "realWorldExample": "Scoping export logic strictly to the data subject's own personal data — and explicitly excluding or redacting co-mingled third-party PII from joint records — is a well-known failure mode privacy engineering teams specifically test for when building GDPR Article 15/20 self-service export tooling."
+      },
+      {
+        "id": "privacy-cross-border-applicable-law",
+        "category": "Business",
+        "pieceType": "pawn",
+        "severity": "severe",
+        "description": "A privacy request-routing system determines which regulation's deadlines and rights apply based on the user's billing address or account signup region, but an EU resident who signed up while traveling (or using a US-registered account) is still entitled to GDPR rights under its extraterritorial scope (Article 3), and a routing rule based solely on billing/signup region would apply the wrong, less-protective framework and deadline.",
+        "idealResponse": "Determine applicable regulatory framework based on the data subject's actual residency/location and the context in which their data was collected (per each regulation's own scope rules, e.g., GDPR Article 3's extraterritorial application to EU residents' data regardless of where the controller is established), not solely on billing address or account region, and default to the most protective applicable deadline/right set when jurisdiction is ambiguous rather than silently applying the platform's default lowest-common-denominator policy.",
+        "whyItMatters": "Misrouting a request to the wrong regulatory framework can mean applying the wrong legal deadline or omitting a right the user actually has (e.g., failing to honor an EU resident's Article 17 erasure right because the account's billing address is in a non-GDPR jurisdiction), which is a genuine compliance gap, not just a UX nuance.",
+        "realWorldExample": "GDPR Article 3's extraterritorial scope explicitly extends protection to EU data subjects regardless of where the data controller is established, which is why mature privacy-request-handling systems determine applicable law from data-subject signals (residency, IP/location at signup, stated jurisdiction) rather than purely from account billing metadata."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 80, "maxUnresolvedCritical": 0 },
+    "xpReward": 420,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 2600 }
+  },
+  {
+    "id": "api-rate-limiting-abuse",
+    "title": "API Rate Limiting & Abuse Handling",
+    "domain": "Platform & API Reliability",
+    "difficulty": "systems",
+    "description": "Design the rate-limiting and abuse-handling layer for a public API platform used by third-party developers. You must choose a limiting algorithm, communicate limits clearly to developers building on top of the API, and detect abuse patterns that individual per-key limits alone can't catch.",
+    "requiredConcepts": [
+      "Token bucket vs sliding-window rate limiting",
+      "429 status code & Retry-After / rate-limit headers",
+      "Idempotency keys for retried writes",
+      "Distributed rate limiter consistency",
+      "Cross-key abuse/anomaly detection"
+    ],
+    "learningGoals": [
+      "Choose and justify a rate-limiting algorithm (token bucket vs fixed/sliding window) for different abuse-prevention goals",
+      "Design clear, standards-based rate-limit signaling (headers, status codes, retry guidance) for third-party developers",
+      "Keep distributed rate limiting consistent across multiple gateway nodes",
+      "Detect coordinated cross-key abuse that per-key limiting alone misses",
+      "Balance abuse prevention against legitimate burst traffic and customer churn risk"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "rate-limit-distributed-consistency",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "critical",
+        "description": "The API runs behind multiple gateway/load-balancer nodes, each tracking rate limits with its own in-memory counter; a client whose requests get load-balanced across all N nodes can effectively achieve N times the intended limit before any single node's counter reflects the true total.",
+        "idealResponse": "Back the rate limiter with a shared, centralized counter store (e.g., Redis using atomic INCR plus EXPIRE, or a distributed token bucket) so all gateway nodes enforce against one true count per key, rather than per-node local counters; explicitly decide and document the fail-open-vs-fail-closed behavior if the shared store becomes unavailable (fail open risks abuse during an outage, fail closed risks blocking all legitimate traffic during an outage), since that tradeoff has real availability and security consequences either way.",
+        "whyItMatters": "Per-node local counters silently multiply the effective rate limit by the number of gateway nodes, meaning the documented limit isn't actually enforced at scale, undermining the entire purpose of having a limit (cost control, abuse prevention, fairness) exactly when the platform has grown large enough for it to matter most.",
+        "realWorldExample": "Centralized atomic counters (commonly backed by Redis INCR/EXPIRE) are the standard architecture for distributed rate limiting specifically to avoid the per-node counter multiplication problem inherent to naive in-memory limiting behind a load balancer."
+      },
+      {
+        "id": "rate-limit-retry-storm-thundering-herd",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "A large batch of clients all get rate-limited around the same time and all receive the same fixed Retry-After value; when that window elapses, all of them retry at the exact same instant, producing a synchronized traffic spike (a thundering herd) that can itself trigger another round of rate limiting or overload the backend.",
+        "idealResponse": "Return a Retry-After header (per RFC 9110/7231) with a randomized jitter added to the base backoff window rather than one exact fixed value for every client hitting the limit at the same time, and document/encourage (or enforce via official SDKs) client-side exponential backoff with jitter for retried requests, so retries spread out over time instead of re-synchronizing into another spike.",
+        "whyItMatters": "Without jitter, rate limiting can paradoxically cause the exact traffic spikes it's meant to prevent, as every throttled client retries in lockstep, which is a well-known distributed-systems failure mode that undermines the reliability the rate limiter was supposed to protect.",
+        "realWorldExample": "Retry-After with randomized jitter, and exponential-backoff-with-jitter on the client side, is the standard mitigation for thundering-herd retry storms described in distributed-systems literature and implemented in most production API client SDKs."
+      },
+      {
+        "id": "rate-limit-idempotency-retried-writes",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "moderate",
+        "description": "A client's write request (e.g., creating an order) gets rate-limited or times out, and the client's automatic retry logic resubmits the same logical request; without any deduplication, the second attempt can create a duplicate order/charge even though from the client's perspective it was just 'retrying a failed request.'",
+        "idealResponse": "Support an Idempotency-Key header (client-generated, unique per logical operation) on all non-idempotent write endpoints, so the server recognizes a retried request carrying the same key within a bounded TTL as a duplicate and returns the original result instead of re-executing the write, following the same pattern documented by major payment/API platforms.",
+        "whyItMatters": "Rate limiting and network flakiness both legitimately cause client retries, and without idempotency keys those ordinary retries directly translate into duplicate side effects (double orders, double charges), meaning the rate-limiting/reliability layer itself becomes a source of data corruption rather than just an availability control.",
+        "realWorldExample": "The Idempotency-Key header pattern (as documented and popularized by payment API platforms like Stripe) is the standard mechanism for making retried non-GET requests safe, and is specifically necessary wherever retries are expected, such as after a 429 or timeout."
+      },
+      {
+        "id": "rate-limit-thirdparty-enduser-error-surfacing",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "When a third-party developer's app hits the platform's rate limit, their own end users (who have no idea an API limit even exists) see a broken, unexplained error in the developer's product, because the developer had no way to anticipate or gracefully handle the limit.",
+        "idealResponse": "Return standard, well-documented rate-limit response headers (e.g., X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset alongside the 429 status) so integrating developers can proactively throttle, queue, or show their own users a meaningful 'please wait' state instead of surfacing a raw platform error, and provide this behavior clearly in API docs and official SDKs so it's the easy/default path, not something developers have to discover by hitting the limit in production.",
+        "whyItMatters": "If rate-limit signaling isn't clear and machine-readable, third-party developers can't build good degradation behavior into their own apps, which means the platform's rate limit ends up damaging the experience of the developer's end users — people who never directly interact with the platform at all and have no context for the error they're seeing.",
+        "realWorldExample": "Returning X-RateLimit-* response headers alongside 429 responses is a widely adopted convention across public APIs specifically so client applications can build informed backoff/queueing behavior rather than treating rate limits as an unexpected failure."
+      },
+      {
+        "id": "rate-limit-quota-dashboard-forecast",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A developer building on the API has no visibility into their current usage against their plan's quota until they suddenly start getting 429s in production, often during a critical period like a product launch, with no warning that they were approaching the limit.",
+        "idealResponse": "Provide a self-service developer dashboard showing real-time quota consumption, historical usage trend, and a simple forecast ('at current usage you'll hit your monthly cap in ~3 days'), plus proactive threshold-crossing notifications (e.g., at 80% and 95% of quota) sent to the developer, rather than leaving 429 responses as the only signal that a limit is approaching.",
+        "whyItMatters": "Reactive-only rate-limit signaling (finding out via production errors) turns a predictable, plannable capacity constraint into a surprise outage for the developer's own users, damaging trust in the platform even though the developer technically agreed to the documented limit.",
+        "realWorldExample": "Proactive quota-usage dashboards and threshold-crossing alerts are standard developer-experience features on mature API platforms, specifically to convert an otherwise reactive rate-limit signal into something developers can plan around in advance."
+      },
+      {
+        "id": "rate-limit-tiered-plan-enforcement-consistency",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "critical",
+        "description": "Rate limits are enforced on the primary REST endpoints according to each customer's pricing tier, but bulk/batch endpoints and outbound webhook fan-out were built later by a different team and never wired into the same quota system, letting a free-tier or abusive user route high volumes of effective traffic through those uncovered surfaces entirely outside their supposed limit.",
+        "idealResponse": "Enforce rate limits and tier-based quotas centrally at the API gateway layer (or a shared middleware/library used by every endpoint, including batch and webhook-triggering paths) rather than per-endpoint ad hoc implementations, so every request surface — including bulk operations that can each trigger many underlying operations — counts against the same quota accounting consistently.",
+        "whyItMatters": "Inconsistent enforcement across endpoints creates a straightforward abuse loophole (route everything through the uncovered batch/webhook path) that directly costs the platform in infrastructure load and lets paying-tier revenue logic be circumvented, undermining both the cost model and the fairness of the tier system for customers who are playing by the documented rules.",
+        "realWorldExample": "Centralizing rate-limit enforcement at the gateway/shared-middleware layer rather than duplicating limit logic per endpoint is standard API platform architecture specifically to avoid this kind of uncovered-surface loophole as new endpoint types get added over time."
+      },
+      {
+        "id": "rate-limit-burst-allowance-churn-risk",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A legitimate customer's product experiences a sudden, unplanned traffic spike (e.g., a viral moment) and immediately starts hitting hard rate limits, getting cut off exactly when the surge in value to them is highest, creating a real risk they see the platform as unreliable at the worst possible time and churn.",
+        "idealResponse": "Use a token-bucket-style limiter with a burst capacity above the steady-state rate (allowing short spikes to be absorbed rather than immediately throttled) combined with a temporary soft-limit escalation path — an automated, time-boxed override that can be granted (with an internal alert to the account team) when a customer's usage spikes sharply above their historical baseline — rather than a purely hard, rigid ceiling with no accommodation for legitimate demand spikes.",
+        "whyItMatters": "A purely rigid limit with no burst tolerance punishes exactly the customers having their best moment (a viral spike is usually good news for them), turning a capacity-protection mechanism into a cause of customer churn and reputational damage for the platform at the worst possible time.",
+        "realWorldExample": "Token bucket algorithms are specifically designed to allow controlled bursts above the sustained rate (up to the bucket's capacity) rather than the strict, burst-intolerant enforcement of a naive fixed-window counter, which is exactly why token bucket is the preferred algorithm for customer-facing rate limiting where legitimate burstiness is expected."
+      },
+      {
+        "id": "rate-limit-cross-key-coordinated-abuse",
+        "category": "Engineering",
+        "pieceType": "knight",
+        "severity": "severe",
+        "description": "An abuser creates many separate API keys/accounts and keeps each individual key's request rate comfortably under the per-key limit, while the aggregate behavior across all their keys — e.g., systematically enumerating sequential resource IDs — is obviously abusive when viewed in aggregate but invisible to any single key's rate-limit check.",
+        "idealResponse": "Layer an anomaly/abuse-detection system on top of per-key rate limiting that correlates behavior across keys (shared IP address or ASN, correlated request timing patterns, sequential-ID enumeration signatures, shared payment method or signup fingerprint) to flag coordinated abuse that no individual key's limit would catch, since per-key token-bucket limiting is necessary but not sufficient on its own.",
+        "whyItMatters": "Purely per-key rate limiting has a structural blind spot: it can only ever see one key's traffic in isolation, so any abuser willing to split their activity across enough keys can stay under the radar indefinitely while still extracting the same aggregate value (scraped data, enumerated resources) they would have gotten from a single unthrottled key.",
+        "realWorldExample": "Cross-account/cross-key correlation (shared IP/ASN clustering, request-pattern fingerprinting) layered on top of per-key limits is standard practice in API platform trust-and-safety systems specifically because per-key limiting alone is a well-known, easily-circumvented control against a moderately sophisticated abuser."
+      },
+      {
+        "id": "rate-limit-scoped-keys-blast-radius",
+        "category": "Engineering",
+        "pieceType": "knight",
+        "severity": "moderate",
+        "description": "A developer's single API key with full account-wide permissions and one shared rate-limit bucket gets embedded in a mobile app or leaked in a public code repository; because it's one key with full scope, a leak means an attacker gets full account access and consumes the account's entire shared quota, and revoking it breaks every integration using that one key simultaneously.",
+        "idealResponse": "Support multiple scoped API keys per account, each with least-privilege permissions (e.g., read-only vs. write, specific resource scopes) and independently tracked sub-quotas under the account's overall limit, so a single leaked key has a bounded blast radius (limited permissions, limited quota impact) and can be revoked/rotated individually without breaking every other integration on the same account.",
+        "whyItMatters": "A single all-powerful API key per account means every leak is a worst-case leak and every rotation is a worst-case operational disruption; scoped keys with independent sub-limits turn 'we leaked a key' from an account-wide incident into a contained, individually-recoverable one.",
+        "realWorldExample": "Scoped, independently-revocable API keys with least-privilege permissions are standard practice on mature API platforms specifically to bound the blast radius of credential leakage, a core application of the general least-privilege security principle to API key design."
+      },
+      {
+        "id": "rate-limit-quota-exhaustion-attack",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "critical",
+        "description": "An attacker who knows or guesses a victim's API key or account identifier can deliberately send enough requests using that identifier to exhaust the victim's rate-limit quota, denying the legitimate key owner service even though the attacker isn't trying to gain anything from the API themselves — a denial-of-service attack that abuses the rate limiter as its weapon.",
+        "idealResponse": "Validate authentication/authorization before counting a request against a specific key's quota wherever possible (so invalid or spoofed credential attempts don't consume a legitimate victim's allowance), separate anonymous/unauthenticated request limiting (by IP) from authenticated per-key limiting so the two pools can't be conflated, and treat a sudden atypical spike in requests against one specific key (especially failed-auth-adjacent patterns) as itself a signal worth alerting on rather than purely as normal usage against that key's bucket.",
+        "whyItMatters": "If simply presenting (or guessing) someone else's identifier is enough to burn through their quota, the rate limiter itself becomes an attack vector — turning a control meant to protect availability and fairness into a tool for denying service to a specific targeted legitimate user.",
+        "realWorldExample": "Separating unauthenticated/IP-based limiting from authenticated per-key limiting, and validating credentials before quota consumption, is a standard defensive pattern specifically to prevent a rate limiter from being weaponized as a targeted denial-of-service mechanism against a specific account."
+      },
+      {
+        "id": "rate-limit-accessible-status-signaling",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "A developer-facing dashboard shows API quota/rate-limit status using only a color change (green/amber/red bar) to indicate how close an account is to its limit, with no text label, icon, or accessible live-region announcement, making the warning invisible to colorblind users or anyone using a screen reader.",
+        "idealResponse": "Pair any color-coded quota/status indicator with a text label and icon conveying the same information (e.g., 'Warning: 92% of monthly quota used', not just an amber bar) and use an ARIA live region so screen reader users get an announcement when their status crosses a warning threshold in real time, rather than relying on color alone to carry the meaning (per WCAG's guidance against using color as the sole means of conveying information).",
+        "whyItMatters": "Rate-limit and quota status is exactly the kind of information a developer needs to act on before it becomes a production incident; if that signal is only conveyed through color, a meaningful fraction of users (colorblind users, screen reader users) simply don't receive the warning at all.",
+        "realWorldExample": "WCAG 1.4.1 explicitly requires that color not be the only visual means of conveying information, which is why accessible dashboards pair color-coded status with text/icon labels and live-region announcements for real-time state changes."
+      },
+      {
+        "id": "rate-limit-fixed-window-boundary-burst",
+        "category": "Engineering",
+        "pieceType": "pawn",
+        "severity": "severe",
+        "description": "A fixed-window rate limiter (e.g., 'reset the counter every hour on the hour') allows a client to send the full limit's worth of requests at 12:59:59 and then immediately send another full limit's worth at 1:00:01, effectively achieving double the intended rate within a two-second span right at the window boundary.",
+        "idealResponse": "Use a sliding-window algorithm (either a sliding window log tracking exact request timestamps, or the more memory-efficient sliding window counter that weights the previous window's count proportionally into the current one) instead of a naive fixed/tumbling window, specifically to smooth out the boundary-doubling behavior, accepting the somewhat higher memory/compute cost as the tradeoff for genuinely enforcing the intended rate.",
+        "whyItMatters": "Fixed-window counters have a well-known, exploitable boundary condition that lets any client double their effective allowed rate simply by timing bursts around the window edge, meaning the documented limit isn't actually the real ceiling on how much traffic the client can send in any given rolling period.",
+        "realWorldExample": "The fixed-window boundary-burst problem and its resolution via sliding-window-log or sliding-window-counter algorithms is a well-documented comparison in rate-limiting algorithm literature and is one of the standard reasons production systems choose sliding-window or token-bucket approaches over naive fixed windows for anything security/abuse-sensitive."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 78, "maxUnresolvedCritical": 0 },
+    "xpReward": 400,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 2500 }
+  }
+]

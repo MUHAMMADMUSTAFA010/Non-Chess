@@ -1,0 +1,637 @@
+[
+  {
+    "id": "checkout-payment-failure",
+    "title": "Checkout & Payment Failure Handling",
+    "domain": "Checkout & Payments",
+    "difficulty": "foundations",
+    "description": "A customer is completing checkout on a mid-size e-commerce app, entering card details and confirming a purchase. The core goal of getting the payment to succeed and the order confirmed can be blocked or silently corrupted by decline handling, network timing, and payment-provider quirks that naive implementations get wrong. Identify where the flow can double-charge, dead-end, or leak sensitive data, and design the response for each.",
+    "requiredConcepts": [
+      "idempotency keys",
+      "soft vs hard decline codes",
+      "PCI DSS scope",
+      "3D Secure / SCA redirect flow",
+      "webhook signature verification",
+      "payment retry UX"
+    ],
+    "learningGoals": [
+      "Differentiate retry-safe soft declines from non-retryable hard declines and design messaging accordingly",
+      "Prevent duplicate charges using idempotency keys across client retries and webhook redelivery",
+      "Scope PCI DSS compliance boundaries by never logging or storing raw cardholder data",
+      "Design checkout UX that survives network interruption without losing payment state",
+      "Recognize when to offer an alternate payment method instead of a dead-end decline screen"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "checkout-soft-decline-messaging",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "A card is declined for insufficient funds (a retry-safe soft decline) but the checkout shows the same generic 'Payment failed, please try again' message used for a stolen-card hard decline.",
+        "idealResponse": "Map the processor's decline code to a soft/hard classification and branch messaging: soft declines show 'Your bank couldn't authorize this — try again or use a different card' with a retry CTA; hard declines show 'This card can't be used for this purchase' and steer straight to adding a new payment method without a retry option.",
+        "whyItMatters": "Treating all declines identically causes users to hopelessly retry a card that will never succeed, or abandon a cart when a simple retry would have worked, directly costing conversion.",
+        "realWorldExample": "This mirrors how card networks distinguish soft declines (insufficient funds, expired card, retry-safe) from hard declines (stolen card, pickup card, do not retry); conflating them in UI copy is a common cause of duplicate-charge support tickets and needless cart abandonment."
+      },
+      {
+        "id": "checkout-double-submit-idempotency",
+        "category": "Engineering",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A user double-clicks 'Pay Now' on a slow connection, or taps it again after seeing no immediate feedback, risking two charge attempts for one order.",
+        "idealResponse": "Disable the submit button and swap to a loading spinner on first click, and generate a client-side idempotency key sent with the charge request so the payment processor treats repeated submissions with the same key as a single operation.",
+        "whyItMatters": "Without this, users can be charged twice for one purchase, generating chargebacks, refund overhead, and trust damage that outweighs the cost of preventing it.",
+        "realWorldExample": "This mirrors the Stripe/Adyen pattern of an Idempotency-Key header attached to charge requests, where the processor returns the original charge result for any duplicate key instead of creating a second charge."
+      },
+      {
+        "id": "checkout-charge-confirmation-timeout",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "critical",
+        "description": "The network drops after the payment processor successfully charges the card but before the app receives the confirmation response, leaving the user staring at a spinner with no way to know if they were charged.",
+        "idealResponse": "On reconnect or timeout, poll an order-status endpoint keyed by the same idempotency key used for the charge, rather than resubmitting the payment, and only show 'order confirmed' or 'payment could not be verified, do not resubmit' based on that authoritative check.",
+        "whyItMatters": "This is the single failure that fully blocks the core checkout goal: the user cannot tell if they paid, and resubmitting blind risks a second real charge while doing nothing risks losing a paid order.",
+        "realWorldExample": "This mirrors why payment SDKs push idempotency keys as mandatory rather than optional: the network-ambiguity window between 'processor charged' and 'client received response' is exactly what idempotent status polling is designed to resolve safely."
+      },
+      {
+        "id": "checkout-webhook-duplicate-delivery",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "The payment provider's webhook for 'payment succeeded' is redelivered twice (a common at-least-once delivery guarantee) or arrives after a later 'refunded' event due to network jitter.",
+        "idealResponse": "Key webhook handling off the event's unique event ID with a dedupe table so a repeated event is a no-op, and drive order state through an explicit state machine (pending to paid to refunded) that rejects out-of-order transitions rather than blindly applying whatever event arrives last.",
+        "whyItMatters": "Without dedupe and ordering guards, an order can be marked paid twice (double-fulfilling inventory) or a refund event can be silently dropped, corrupting order state and financial reconciliation.",
+        "realWorldExample": "This mirrors documented guidance from major payment platforms that webhooks are at-least-once and may arrive out of order, which is why they recommend verifying the event signature, deduping by event ID, and never treating webhook arrival order as source of truth."
+      },
+      {
+        "id": "checkout-3ds-redirect-abandonment",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "Strong Customer Authentication redirects the user to their bank's 3D Secure challenge page, and the user closes the tab or their bank session times out mid-challenge, leaving the order in limbo.",
+        "idealResponse": "Persist the cart and order-intent state server-side keyed to the session before the redirect, and on return (or on the user re-entering checkout later) detect the abandoned authentication and resume from 'complete authentication' rather than restarting the entire checkout form.",
+        "whyItMatters": "Without state persistence across the redirect, a legitimate SCA-compliant purchase gets abandoned and the customer has to re-enter their entire order, which measurably increases drop-off at exactly the step regulation requires.",
+        "realWorldExample": "This mirrors why PSD2-compliant EU checkouts treat the ACS (Access Control Server) redirect as a resumable sub-flow rather than a linear step, since bank-side authentication latency and failure rates are outside the merchant's control."
+      },
+      {
+        "id": "checkout-dcc-currency-mismatch",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A foreign-issued card triggers Dynamic Currency Conversion at the payment gateway, so the amount the customer is actually charged in their home currency differs from the price shown in the store's display currency.",
+        "idealResponse": "Decide and disclose the conversion policy explicitly: either always charge in the store's settlement currency and let the card network convert (showing 'approximate charge in your currency: X'), or clearly present the DCC-converted amount and exchange rate before the user confirms payment.",
+        "whyItMatters": "Silent currency mismatches between the displayed price and the actual charge are a leading cause of 'unauthorized charge' disputes and chargebacks even when the merchant did nothing technically wrong.",
+        "realWorldExample": "This mirrors the standard card network disclosure requirement that DCC conversion rates and fees be shown to the cardholder before the transaction completes, precisely because undisclosed conversion differences drive dispute volume."
+      },
+      {
+        "id": "checkout-alt-payment-method-fallback",
+        "category": "UX",
+        "pieceType": "knight",
+        "severity": "severe",
+        "description": "A card is hard-declined, and instead of just showing an error, the checkout can offer a completely different payment rail (a saved wallet, buy-now-pay-later, or a stored alternate card) without losing the cart contents or shipping details already entered.",
+        "idealResponse": "On hard decline, preserve the entire checkout session (cart, address, shipping selection) and surface alternate payment methods inline on the same screen as first-class options, not by forcing the user back to a payment-method picker that resets unrelated fields.",
+        "whyItMatters": "A dead-end decline screen converts a recoverable failure into full cart abandonment, whereas preserving session state and offering a real alternative recovers a meaningful share of otherwise-lost orders.",
+        "realWorldExample": "This mirrors why major checkout providers surface wallet and BNPL options as equal-weight fallbacks rather than secondary links, since forcing a full re-entry after a decline is one of the highest-drop-off points in funnel analytics."
+      },
+      {
+        "id": "checkout-pan-log-exposure",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "moderate",
+        "description": "An engineer adds a debug log line during an incident investigation that includes the full request body, which contains the raw card number and CVV entered by the user.",
+        "idealResponse": "Enforce field-level redaction at the logging middleware layer so PAN and CVV fields are masked or excluded before any log line is written, and route all raw card data through the PCI-scoped payment processor's tokenization endpoint so the application never holds it at all.",
+        "whyItMatters": "Logging raw cardholder data expands PCI DSS audit scope to every system that log touches, and a leaked log file containing PANs is a reportable data exposure regardless of intent.",
+        "realWorldExample": "This mirrors why PCI DSS requires that primary account numbers be rendered unreadable wherever stored and that CVV never be stored post-authorization at all; tokenization at the payment provider is the standard way applications avoid ever holding raw card data."
+      },
+      {
+        "id": "checkout-color-only-error-indication",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "An invalid card field is indicated only by turning its border red, with no icon, text, or other non-color signal.",
+        "idealResponse": "Pair the red border with an inline text error message and an error icon adjacent to the field, and set aria-invalid and aria-describedby on the input so the error is conveyed to screen reader users and to colorblind users alike.",
+        "whyItMatters": "Color-only error indication is invisible to colorblind users and to anyone using a screen reader, silently blocking a subset of users from ever discovering why checkout won't submit.",
+        "realWorldExample": "This is a direct instance of WCAG 2.1 Success Criterion 1.4.1 (Use of Color), which requires that color not be the only visual means of conveying information such as a form validation error."
+      },
+      {
+        "id": "checkout-card-input-paste-formatting",
+        "category": "UX",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "A user pastes a card number copied from a password manager or bank app that includes spaces or dashes, and the auto-formatting input strips or mishandles it, leaving a garbled or rejected value.",
+        "idealResponse": "Sanitize pasted input by stripping all non-digit characters before applying the input's own grouping format, so paste behaves identically to manual typing regardless of the source formatting.",
+        "whyItMatters": "Card number fields are one of the most paste-from-password-manager use cases in any form, and a paste that silently breaks formatting causes confusing validation failures on a field users can't easily proofread.",
+        "realWorldExample": "This mirrors standard practice in payment SDK input components (e.g., Stripe Elements-style card fields), which normalize pasted values before reapplying visual grouping rather than validating the raw pasted string."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 65, "maxUnresolvedCritical": 0 },
+    "xpReward": 150,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 0 }
+  },
+  {
+    "id": "signup-otp-auth",
+    "title": "Signup & OTP Authentication",
+    "domain": "Signup & Authentication",
+    "difficulty": "foundations",
+    "description": "A new user is signing up for the app and must verify their phone number via a one-time passcode before their account is created. What looks like a simple 'send a code, check a code' flow hides delivery failures, timing races, and security gaps that determine whether real users worldwide can actually get in. Identify where the OTP flow breaks down and how to fix it.",
+    "requiredConcepts": [
+      "OTP TTL and single-use enforcement",
+      "rate limiting on auth endpoints",
+      "SMS deliverability limits",
+      "phone number recycling risk",
+      "WebOTP / autofill",
+      "brute-force protection"
+    ],
+    "learningGoals": [
+      "Design OTP delivery and input flows that support platform autofill instead of manual copy-paste",
+      "Apply rate limiting and lockout thresholds to prevent brute-forcing a 6-digit code",
+      "Account for SMS delivery failure and international routing limitations in the signup critical path",
+      "Recognize the account-hijack risk created by recycled phone numbers and design mitigations",
+      "Choose appropriate OTP expiry and single-use invalidation rules"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "otp-autofill-support",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "The OTP input is a plain text field without autocomplete hints, forcing users to switch to Messages, memorize or copy the code, then switch back to paste it manually.",
+        "idealResponse": "Set autocomplete=\"one-time-code\" on the input (enabling iOS/Android SMS autofill) and additionally implement the WebOTP API on supporting browsers so the code fills automatically the moment the SMS arrives, with manual entry always available as a fallback.",
+        "whyItMatters": "Manual app-switching to retrieve a code is one of the highest-friction points in mobile signup and measurably increases OTP-step abandonment, especially on small screens.",
+        "realWorldExample": "This mirrors the standard mobile OTP pattern of pairing the WebOTP API with autocomplete=\"one-time-code\", which is why most modern signup flows auto-fill the code without the user leaving the app."
+      },
+      {
+        "id": "otp-resend-multiple-active-codes",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A user taps 'resend code' multiple times in quick succession before the first SMS arrives, and the backend generates a new code each time without invalidating the previous ones, so it's unclear which code is actually valid.",
+        "idealResponse": "Enforce a resend cooldown (e.g., 30-60 seconds) shown as a visible countdown that disables the resend button, and invalidate all previously issued codes for that phone number the moment a new one is generated so only the most recently sent code ever verifies.",
+        "whyItMatters": "Multiple simultaneously valid codes create confusing verification failures when a user pastes an older SMS, and needless resend spam also drives up SMS provider costs.",
+        "realWorldExample": "This mirrors standard OTP implementations that pair a short resend cooldown window with single-active-code invalidation, since allowing multiple valid codes at once is a common source of 'my code doesn't work' support tickets."
+      },
+      {
+        "id": "otp-sms-delivery-silent-failure",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "critical",
+        "description": "The SMS carrier silently filters or fails to deliver the OTP message due to international routing issues or carrier-level spam filtering, and the app has no way to detect this, leaving the user stuck on the verification screen indefinitely with no code ever arriving.",
+        "idealResponse": "Track delivery receipts from the SMS provider where available, and after a set wait with no delivery confirmation, proactively surface 'Having trouble receiving this?' with a fallback path (voice call OTP or an alternate verification method) rather than leaving the user staring at a code field with nothing to act on.",
+        "whyItMatters": "This is the failure that fully blocks the core signup goal: a user in a poorly served SMS region can be completely unable to create an account, with no error and no path forward.",
+        "realWorldExample": "This mirrors why many auth providers offer voice-call OTP delivery as an explicit fallback tier, since SMS routing reliability varies significantly by country and carrier and cannot be assumed to be uniform."
+      },
+      {
+        "id": "otp-verify-endpoint-rate-limit",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "The OTP verification endpoint accepts unlimited guesses of the 6-digit code with no rate limiting, making it feasible to brute-force within the code's validity window.",
+        "idealResponse": "Rate-limit verification attempts per phone number and per IP (e.g., 5 attempts before lockout), return HTTP 429 with a Retry-After header once exceeded, and invalidate the code entirely after the attempt threshold rather than allowing indefinite retries against the same code.",
+        "whyItMatters": "A 6-digit numeric code has only one million possibilities; without attempt limits, automated brute-forcing can plausibly guess it before the code expires, allowing account takeover during signup.",
+        "realWorldExample": "This mirrors OWASP's authentication guidance to rate-limit and lock out OTP verification attempts, since a short numeric code space is only safe when attempts are throttled, not because the code space itself is large."
+      },
+      {
+        "id": "otp-recycled-phone-number-hijack",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A phone number previously belonging to another person is reassigned by the carrier to a new subscriber, and that new subscriber signs up or requests account recovery, potentially gaining access to data or expectations tied to the old owner's number.",
+        "idealResponse": "Require an additional verification factor (email confirmation, or a short delay-and-reverify period) before fully trusting a phone number for security-sensitive actions like account recovery, and treat phone-only verification as sufficient for initial signup but not as a standalone recovery factor for an existing account.",
+        "whyItMatters": "Phone number recycling is a known and documented risk vector; treating a verified phone number as a permanent, unique identity anchor can let a stranger inherit access tied to the previous owner.",
+        "realWorldExample": "This mirrors why several major platforms added policies requiring dormant or reassigned phone numbers to be re-verified through a secondary channel before being trusted for account recovery, since carriers routinely recycle inactive numbers after a dormancy period."
+      },
+      {
+        "id": "otp-international-sms-fallback-voice",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "Some countries have significantly higher SMS costs and lower deliverability through the default SMS provider route, making OTP signup unreliable or expensive to support at scale for those regions.",
+        "idealResponse": "Define an explicit policy: after N failed SMS delivery attempts to a given region, or based on known-poor-deliverability country codes, automatically offer a voice-call OTP or route through a regional SMS provider with better local delivery rates.",
+        "whyItMatters": "Without a regional fallback policy, whole markets can experience effectively broken signup, and the business either overpays for unreliable delivery or silently loses users in those regions.",
+        "realWorldExample": "This mirrors how communications platforms route SMS through multiple regional carriers with automatic failover, and why many auth providers offer voice OTP specifically as a mitigation for countries with poor SMS-A2P deliverability."
+      },
+      {
+        "id": "otp-totp-backup-for-sms-deadzones",
+        "category": "Engineering",
+        "pieceType": "knight",
+        "severity": "severe",
+        "description": "Instead of only ever retrying SMS when delivery is unreliable, the signup flow can offer an authenticator-app (TOTP) or app-push-based verification path as an alternative to SMS entirely for users in regions or on carriers with known poor SMS deliverability.",
+        "idealResponse": "Detect repeated SMS delivery failure or known-problematic carrier prefixes and offer 'verify with an authenticator app instead' as a lateral path, generating a TOTP secret and QR code so the user can complete signup without depending on SMS at all.",
+        "whyItMatters": "This turns a hard dependency on one delivery channel into a resilient multi-path flow, recovering signups that would otherwise be permanently lost to SMS infrastructure the product has no control over.",
+        "realWorldExample": "This mirrors why many identity platforms support both SMS OTP and TOTP/authenticator-app enrollment as parallel verification factors, since relying on a single external delivery channel for a core signup step is a known single point of failure."
+      },
+      {
+        "id": "otp-code-ttl-single-use",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "moderate",
+        "description": "An OTP code has no expiry set, or remains valid for reuse after a successful verification, meaning an old SMS found later (or a code intercepted once) still works.",
+        "idealResponse": "Set a short TTL on generated codes (5-10 minutes is standard) and mark the code as consumed immediately upon successful verification so it cannot be replayed, returning an explicit 'code expired, request a new one' error after the TTL lapses.",
+        "whyItMatters": "A code that never expires or can be reused indefinitely widens the window during which an intercepted or leaked SMS can be used to complete signup or take over verification.",
+        "realWorldExample": "This mirrors standard OTP implementation guidance of short TTLs (typically 5-10 minutes) combined with single-use invalidation, which is why most SMS codes explicitly state an expiry window in the message text itself."
+      },
+      {
+        "id": "otp-digit-boxes-screen-reader-labels",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "The OTP entry UI uses six separate single-digit input boxes for visual appeal, but the boxes have no programmatic label or grouping, so a screen reader announces them only as unlabeled generic text fields.",
+        "idealResponse": "Group the six inputs in a fieldset with a legend or aria-label of 'Enter 6-digit verification code', label each box with its position (e.g., aria-label=\"Digit 1 of 6\"), and ensure focus moves logically between them, or offer a single combined input as the accessible alternative.",
+        "whyItMatters": "Unlabeled segmented inputs are effectively unusable for screen reader users, who cannot tell what they're filling in or how many digits remain, blocking a subset of users from ever completing signup.",
+        "realWorldExample": "This is a direct instance of WCAG 2.1 Success Criterion 4.1.2 (Name, Role, Value), which requires that UI components have programmatically determinable names so assistive technology can convey their purpose."
+      },
+      {
+        "id": "otp-resend-countdown-accessibility",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "The resend-code countdown timer updates only visually (e.g., 'Resend in 0:29') with no programmatic announcement, so screen reader users have no way to know when the resend button becomes available again without repeatedly re-navigating to it.",
+        "idealResponse": "Wrap the countdown status in a polite aria-live region that announces state changes sparingly (e.g., once when it becomes available: 'You can now resend the code'), rather than announcing every second, which would be disruptive.",
+        "whyItMatters": "Without a live-region announcement, screen reader users are left guessing when they can retry, effectively adding friction disabled users don't have to accept while sighted users do not experience the same delay.",
+        "realWorldExample": "This mirrors WCAG 2.1 Success Criterion 4.1.3 (Status Messages) guidance to use aria-live regions for state changes that matter to the user without requiring them to shift focus, applied here to a resend-availability timer."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 60, "maxUnresolvedCritical": 0 },
+    "xpReward": 120,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 0 }
+  },
+  {
+    "id": "password-reset-flow",
+    "title": "Password Reset Flow",
+    "domain": "Account Recovery",
+    "difficulty": "foundations",
+    "description": "A user has forgotten their password and requests a reset link by email. This flow sits at the intersection of security and support burden: get it wrong and you either lock legitimate users out, leak whether an email is registered, or leave a window open for account takeover. Walk through the flow from request to token consumption to post-reset session handling.",
+    "requiredConcepts": [
+      "account enumeration prevention",
+      "single-use token expiry",
+      "session invalidation on credential change",
+      "rate limiting reset requests",
+      "secure link delivery",
+      "password strength feedback"
+    ],
+    "learningGoals": [
+      "Prevent account enumeration by normalizing responses regardless of whether an email exists",
+      "Design reset tokens that are single-use, short-lived, and invalidated on first consumption",
+      "Invalidate all active sessions and refresh tokens after a successful password reset",
+      "Anticipate email security gateways prefetching reset links and design around premature token consumption",
+      "Rate-limit reset requests to prevent enumeration and harassment via email bombing"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "reset-account-enumeration-messaging",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "The 'forgot password' form shows 'No account found with that email' when the email isn't registered but 'Reset link sent!' when it is, letting anyone probe which emails have accounts.",
+        "idealResponse": "Return the identical message regardless of whether the email is registered, e.g., 'If an account exists for this email, a reset link has been sent,' and take the same amount of time to respond in both cases to avoid timing-based enumeration.",
+        "whyItMatters": "Differentiated responses let an attacker silently build a list of valid registered emails for a target audience, which can then be used for targeted phishing or credential-stuffing campaigns.",
+        "realWorldExample": "This mirrors OWASP's authentication guidance on preventing user enumeration, which explicitly recommends identical response messages and response timing for both existing and non-existing accounts on password-reset and login forms."
+      },
+      {
+        "id": "reset-link-opened-twice",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A user opens the reset email on their phone and clicks the link, then also clicks the same link later from their laptop's email client, and the second attempt needs to fail clearly rather than crash or silently do nothing.",
+        "idealResponse": "On a second attempt with an already-consumed token, show an explicit message like 'This reset link has already been used. Request a new one' with a direct link back to the forgot-password form, rather than a generic error or blank page.",
+        "whyItMatters": "Users routinely open the same email link from multiple devices or tabs; a confusing failure here reads as a broken product rather than expected single-use token behavior, driving avoidable support contacts.",
+        "realWorldExample": "This mirrors standard single-use token UX patterns where a second consumption attempt returns a specific, actionable error state distinct from a generic expired-or-invalid message, since the causes and recommended next steps differ."
+      },
+      {
+        "id": "reset-token-expiry-single-use",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "critical",
+        "description": "The password reset token never expires and can be used repeatedly, so a reset email sitting unread for months, forwarded accidentally, or archived in an inbox breach remains a permanently valid account-takeover credential.",
+        "idealResponse": "Generate a cryptographically random, single-use token with a short expiry (e.g., 15-60 minutes), invalidate it immediately upon first successful use, and invalidate it early if the user requests another reset before using the first one.",
+        "whyItMatters": "This is the failure that fully breaks the security goal of the entire flow: an indefinitely valid reset token turns any historical exposure of that one email into a permanent backdoor into the account.",
+        "realWorldExample": "This mirrors OWASP ASVS requirements that password reset tokens be single-use, time-limited, and invalidated on consumption or superseded by a newer request, treating them with the same rigor as session tokens."
+      },
+      {
+        "id": "reset-session-invalidation-all-devices",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "After a user successfully resets their password, their old sessions and refresh tokens on other devices (including a potential attacker's device, if the reset was triggered because of a compromise) remain valid.",
+        "idealResponse": "On successful password reset, revoke all existing sessions and refresh tokens for that account server-side, forcing re-authentication everywhere, and optionally notify the user by email that a password change occurred and all devices were signed out.",
+        "whyItMatters": "If the reset was triggered specifically because an account was compromised, failing to kill other sessions leaves the attacker's session active even after the legitimate user changes the password, defeating the point of the reset.",
+        "realWorldExample": "This mirrors OWASP's session management guidance that any credential change should invalidate all other active sessions, which is why most account-security-conscious platforms sign a user out everywhere after a password change."
+      },
+      {
+        "id": "reset-support-manual-bypass-policy",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A user contacts customer support claiming they can't access their email to complete a reset, and support needs a defined policy for whether and how to manually reset a password without the normal token flow.",
+        "idealResponse": "Define a documented identity-verification procedure for manual resets (e.g., verifying account-specific details support can't have pre-guessed, plus a mandatory forced re-verification of a secondary factor) and log every manual reset with the agent's identity for audit, rather than leaving it to individual agent discretion.",
+        "whyItMatters": "An undocumented support bypass is a soft spot attackers specifically target via social engineering, since it's often weaker than the automated flow it's meant to substitute for.",
+        "realWorldExample": "This mirrors why security-mature support organizations require documented identity-verification runbooks and audit logging for any manual account-recovery action, precisely because support-assisted resets are a common social-engineering target."
+      },
+      {
+        "id": "reset-request-rate-limit-email-bombing",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "The forgot-password form allows unlimited reset requests for the same email with no rate limiting, letting someone repeatedly trigger reset emails to a victim's inbox as a harassment vector (email bombing).",
+        "idealResponse": "Rate-limit reset requests per email address and per requesting IP (e.g., a small number per hour), and once the limit is hit, silently no-op further requests (returning the same generic confirmation message) rather than revealing that a limit was hit.",
+        "whyItMatters": "Without rate limiting, the reset flow itself becomes a harassment tool that floods a target's inbox, and it can also be abused to probe enumeration timing at volume.",
+        "realWorldExample": "This mirrors standard abuse-prevention guidance to rate-limit password-reset request endpoints the same way login endpoints are rate-limited, since both are commonly targeted for automated abuse at scale."
+      },
+      {
+        "id": "reset-link-prefetch-scanner-consumption",
+        "category": "UX",
+        "pieceType": "knight",
+        "severity": "severe",
+        "description": "Corporate email security gateways and some email clients automatically prefetch or 'scan' links inside incoming emails for safety, which can consume a single-use GET-based reset link before the human user ever clicks it, making the link appear broken to a legitimate user.",
+        "idealResponse": "Design the reset link's GET request to render a confirmation page with a 'Reset my password' button rather than immediately consuming the token, so the token is only actually invalidated on the subsequent user-initiated POST action, not on the initial link visit.",
+        "whyItMatters": "Without this, users on corporate email systems experience seemingly random 'this link is already used' errors on links they never clicked, a confusing failure mode that looks like a product bug but is actually a security-scanner side effect.",
+        "realWorldExample": "This mirrors a well-documented interaction pattern where enterprise email security gateways (such as link-safety prescanning features) prefetch URLs in emails, which is why single-use token flows are commonly designed with a confirm-then-consume step rather than consuming on the initial GET."
+      },
+      {
+        "id": "reset-password-history-realtime-feedback",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "moderate",
+        "description": "A user sets a new password on the reset form but only discovers after submitting that it's too weak or identical to their previous password, having to redo the whole form.",
+        "idealResponse": "Show real-time strength feedback as the user types (using an entropy-based estimator rather than naive character-class rules), and check password reuse against recent history at submit time with a clear, specific message like 'Choose a password you haven't used recently' rather than a generic rejection.",
+        "whyItMatters": "Discovering password policy violations only after full submission adds friction at the exact moment a frustrated, locked-out user is trying to regain access, increasing abandonment of the recovery flow itself.",
+        "realWorldExample": "This mirrors the industry shift (reflected in NIST 800-63B guidance) away from rigid composition rules toward real-time strength estimation and blocking known-compromised or recently-reused passwords, which reduces both weak-password selection and reset-form abandonment."
+      },
+      {
+        "id": "reset-password-toggle-aria",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "The 'show password' eye icon toggle on the new-password field is a clickable icon with no accessible name or state, so screen reader users can't tell it exists or whether the password is currently visible or masked.",
+        "idealResponse": "Implement the toggle as a real button element with an accessible name that changes with state (e.g., 'Show password' / 'Hide password') and an aria-pressed attribute reflecting the current visibility state.",
+        "whyItMatters": "Without an accessible name and state, screen reader users lose access to a convenience feature sighted users rely on to avoid typo-driven reset failures, and may not even know the control exists.",
+        "realWorldExample": "This is a direct instance of WCAG 2.1 Success Criterion 4.1.2 (Name, Role, Value), which requires interactive controls to expose their name, role, and state programmatically so assistive technology can convey them accurately."
+      },
+      {
+        "id": "reset-expiry-countdown-clarity",
+        "category": "UX",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "The reset email states the link 'will expire soon' with no specific time, so users who don't act immediately are surprised when it's expired minutes or hours later with no indication of how long they actually had.",
+        "idealResponse": "State the exact expiry window in the email itself (e.g., 'This link expires in 30 minutes') and, on an expired-link attempt, restate that window in the error message alongside a direct link to request a new one.",
+        "whyItMatters": "Vague expiry language turns a predictable, by-design limitation into a confusing dead end, generating support contacts for behavior that was actually working as intended.",
+        "realWorldExample": "This mirrors standard transactional email practice of stating explicit expiry windows in reset and verification emails, since vague time language is a common source of user confusion about time-limited security tokens."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 65, "maxUnresolvedCritical": 0 },
+    "xpReward": 140,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 0 }
+  },
+  {
+    "id": "file-upload-flow",
+    "title": "File Upload Flow",
+    "domain": "Content & Media",
+    "difficulty": "foundations",
+    "description": "A user is uploading a profile photo or document attachment inside the app. Uploads look like a solved problem, but they combine three failure-prone areas at once: unreliable networks, untrusted file content, and storage or legal policy. Identify what breaks when the file is large, malicious, interrupted, or simply the wrong type.",
+    "requiredConcepts": [
+      "server-side MIME/content validation",
+      "resumable/chunked upload",
+      "async malware scanning",
+      "EXIF metadata stripping",
+      "storage lifecycle policy",
+      "accessible file input"
+    ],
+    "learningGoals": [
+      "Never trust client-declared file extension or MIME type; validate via server-side content sniffing",
+      "Design resumable chunked uploads that survive network interruption without restarting from zero",
+      "Balance security scanning latency against UX using async quarantine-then-publish patterns",
+      "Strip identifying metadata (EXIF/GPS) from uploaded media before storage or display",
+      "Ensure upload controls are keyboard- and screen-reader-accessible, not drag-and-drop only"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "upload-large-file-progress-indicator",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "A user uploads a large video or high-resolution image on a slow connection, and the UI shows nothing but a static spinner for the multi-minute duration, giving no indication of progress or whether the app has frozen.",
+        "idealResponse": "Show a determinate progress bar with percentage and estimated bytes transferred, driven by actual upload progress events, and provide a visible cancel option so the user retains control instead of wondering whether to force-quit the app.",
+        "whyItMatters": "An indeterminate spinner during a long operation reads identically to a frozen app, driving users to kill the upload themselves or lose confidence in the product exactly when patience would have succeeded.",
+        "realWorldExample": "This mirrors why upload UIs universally move to determinate progress bars with byte/percentage counters for transfers expected to take more than a couple of seconds, since perceived-frozen-app abandonment is a well-known UX failure mode for indeterminate long operations."
+      },
+      {
+        "id": "upload-interrupted-resume",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A large file upload is interrupted by a dropped Wi-Fi connection at 90% complete, and the only option is to restart the entire upload from zero.",
+        "idealResponse": "Implement chunked upload with byte-range tracking so that on reconnect, the client queries how much of the file the server already has and resumes sending only the remaining chunks, rather than retransmitting the whole file.",
+        "whyItMatters": "Forcing a full restart on any interruption disproportionately punishes users on unreliable mobile or rural connections, who are also the ones most likely to be interrupted in the first place.",
+        "realWorldExample": "This mirrors the resumable-upload pattern standardized by protocols like tus, where the client and server track byte offsets so an interrupted transfer resumes from its last acknowledged chunk instead of restarting."
+      },
+      {
+        "id": "upload-mime-extension-trust",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "critical",
+        "description": "The server accepts a file's validity based solely on its client-supplied filename extension or declared Content-Type header, so a file renamed from .exe or .php to .jpg is accepted and potentially stored in a location where it could later be executed or served with the wrong content type.",
+        "idealResponse": "Validate the file's actual content by reading its magic bytes/file signature server-side regardless of extension or declared MIME type, reject mismatches outright, store uploads under randomized non-guessable filenames outside any executable path, and serve them with a strict, re-derived Content-Type and Content-Disposition header.",
+        "whyItMatters": "This is the failure that fully breaks the trust model of the entire upload feature: accepting client-asserted file type is the root cause of stored malicious files, path traversal, and content-type confusion attacks.",
+        "realWorldExample": "This mirrors standard secure-upload guidance to never trust client-supplied MIME types or extensions and instead validate via server-side content sniffing (magic-byte inspection), which is the same class of check browsers themselves use for MIME sniffing protection."
+      },
+      {
+        "id": "upload-server-side-size-limit",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "File size is only checked in client-side JavaScript before upload, so a modified or scripted client can bypass it entirely and send an arbitrarily large file straight to the server.",
+        "idealResponse": "Enforce a hard maximum file size at the server/load-balancer/reverse-proxy layer (rejecting with HTTP 413 Payload Too Large) independent of and in addition to any client-side check, which exists only for responsiveness of user feedback.",
+        "whyItMatters": "Client-only validation is not a security control; without a server-enforced limit, oversized uploads can exhaust storage quotas, memory, or bandwidth, becoming a straightforward denial-of-service vector.",
+        "realWorldExample": "This mirrors standard defense-in-depth guidance that any client-side validation (file size, file type, form limits) must be mirrored by an authoritative server-side check, since client code is always fully controllable by the requester."
+      },
+      {
+        "id": "upload-orphaned-storage-policy",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A file finishes uploading to storage successfully, but the parent record (e.g., the post or profile it belongs to) is never created because the user abandons the flow or a later step fails, leaving an orphaned file with no owner or reference.",
+        "idealResponse": "Tag uploads with a pending/unattached state and expiry on creation, and run a periodic cleanup job that deletes unattached uploads past a defined grace period (e.g., 24-48 hours) unless a parent record confirms the association.",
+        "whyItMatters": "Without a lifecycle policy, orphaned uploads accumulate storage cost indefinitely and can also become an unmanaged surface of leftover user content that was never actually intended to be kept.",
+        "realWorldExample": "This mirrors common object-storage lifecycle rules (e.g., bucket lifecycle policies that expire objects under a 'pending' prefix after N days), a standard pattern for cleaning up uploads that never complete their associated transaction."
+      },
+      {
+        "id": "upload-content-moderation-review",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "User-uploaded images or documents are published immediately and visible to other users the instant the upload completes, with no review step for policy-violating or infringing content.",
+        "idealResponse": "Define an explicit moderation policy proportional to risk: for public-facing uploads, hold content in a 'processing/under review' state (automated classification plus optional human review for flagged content) before it's visible to anyone besides the uploader, rather than publishing instantly by default.",
+        "whyItMatters": "Instant, unmoderated publication of user content creates legal exposure (copyright, illegal content) and trust-and-safety risk that is far cheaper to prevent at the publish gate than to remediate after the fact.",
+        "realWorldExample": "This mirrors why most platforms accepting public user-generated uploads implement an automated pre-publish classification pass (and escalate ambiguous cases to human review) rather than exposing every upload publicly the instant it completes."
+      },
+      {
+        "id": "upload-async-virus-scan-quarantine",
+        "category": "Engineering",
+        "pieceType": "knight",
+        "severity": "severe",
+        "description": "Instead of choosing between 'scan every file synchronously before accepting it' (slow, blocks the UI for large files) or 'skip scanning for speed' (unsafe), the upload can be accepted immediately into a quarantine location with a 'processing' status, scanned asynchronously, and only moved to the publicly accessible location once clean.",
+        "idealResponse": "Accept the upload immediately and show it in a 'processing' state to the uploader, run an async malware scan against the quarantined object, and only promote it to the publicly served location (or reject with a specific message) once the scan completes, rather than making the user wait synchronously or skipping the scan.",
+        "whyItMatters": "A synchronous scan-before-accept approach makes large uploads feel broken due to added latency, while skipping scanning entirely exposes other users to malicious files; the async quarantine pattern gets both fast perceived upload and real security scanning.",
+        "realWorldExample": "This mirrors the common quarantine-bucket pattern where an uploaded object lands in a private staging location, is scanned asynchronously (e.g., with an antivirus engine), and is only copied or made accessible from the public bucket once confirmed clean."
+      },
+      {
+        "id": "upload-exif-metadata-strip",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "moderate",
+        "description": "A user uploads a photo taken on their phone that embeds EXIF metadata including precise GPS coordinates and device information, and the app stores and serves the original file unmodified, exposing that metadata to anyone who downloads it.",
+        "idealResponse": "Strip EXIF metadata (GPS coordinates, device identifiers, timestamps beyond what's needed) from images server-side during processing before storing the public-facing version, while optionally preserving orientation data needed for correct display.",
+        "whyItMatters": "Users generally have no idea their photos contain embedded location data, and unintentionally publishing precise GPS coordinates via a profile photo or post image is a real, well-documented privacy leak vector.",
+        "realWorldExample": "This mirrors why most social and content platforms strip EXIF GPS and device metadata from publicly served images by default, since unintentional location disclosure through photo metadata is a known privacy risk users don't expect."
+      },
+      {
+        "id": "upload-dropzone-keyboard-access",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "The file upload area is implemented purely as a drag-and-drop zone with no visible or keyboard-operable file picker button, making it unusable for keyboard-only users or anyone unable to perform a drag gesture.",
+        "idealResponse": "Always pair the drag-and-drop zone with a real, keyboard-focusable button or label wrapping a native file input, so pressing Enter/Space on a focused element opens the OS file picker as a fully equivalent path to drag-and-drop.",
+        "whyItMatters": "Drag-and-drop-only upload controls exclude keyboard-only users, switch-device users, and many screen reader users from a core action, effectively blocking them from a feature sighted mouse users take for granted.",
+        "realWorldExample": "This is a direct instance of WCAG 2.1 Success Criterion 2.1.1 (Keyboard), which requires all functionality be operable through a keyboard interface without requiring specific timing of individual keystrokes."
+      },
+      {
+        "id": "upload-generic-rejection-message",
+        "category": "UX",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "When a file is rejected for being the wrong type or too large, the error simply says 'Invalid file' with no indication of what file types or size are actually allowed.",
+        "idealResponse": "State the specific constraint that was violated and the actual limits, e.g., 'This file is 45MB, but the maximum is 25MB' or 'Only JPG, PNG, and PDF files are supported,' so the user knows exactly what to do differently.",
+        "whyItMatters": "A generic rejection message forces the user to guess-and-check against unstated rules, adding avoidable friction and repeat failed attempts to a step that should just require one piece of missing information.",
+        "realWorldExample": "This mirrors standard form-validation UX guidance that error messages state the specific rule violated and the valid range or format, rather than a generic failure, since specificity is what actually lets the user self-correct."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 70, "maxUnresolvedCritical": 0 },
+    "xpReward": 160,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 0 }
+  },
+  {
+    "id": "empty-error-loading-states",
+    "title": "Empty, Error & Loading States",
+    "domain": "Core UX Patterns",
+    "difficulty": "foundations",
+    "description": "A screen in the app needs to show data that is loading, empty, or failed to load — three states that are easy to collapse into one lazy 'spinner and a generic error' implementation. That collapse is exactly where users get stuck, confused, or give up. Identify where loading, empty, and error handling needs to branch into distinct, actionable UI.",
+    "requiredConcepts": [
+      "skeleton screens vs spinners",
+      "empty vs error vs loading state differentiation",
+      "partial-failure isolation",
+      "aria-live announcements",
+      "stale-while-revalidate",
+      "request backoff on retry"
+    ],
+    "learningGoals": [
+      "Distinguish empty, error, and loading states with distinct UI rather than one generic fallback",
+      "Prevent infinite loading by enforcing request timeouts that resolve to an actionable error state",
+      "Isolate partial failures so one failed component doesn't blank an entire successful page",
+      "Announce dynamic loading/error state changes to assistive technology via aria-live regions",
+      "Apply backoff/debounce to retry actions to avoid worsening an outage"
+    ],
+    "edgeCaseBank": [
+      {
+        "id": "state-blank-screen-skeleton",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "severe",
+        "description": "While a list of items is being fetched, the screen shows a completely blank white area with nothing until data arrives, rather than any placeholder indicating content is on its way.",
+        "idealResponse": "Show skeleton placeholders shaped like the eventual content (cards, list rows, avatar circles) immediately on navigation, so the layout is visually populated from the first frame even before real data arrives.",
+        "whyItMatters": "A blank screen reads as broken or slow far more than a skeleton does, even at identical actual load time, because skeletons signal 'something is happening and here's roughly what's coming.'",
+        "realWorldExample": "This mirrors why most modern content-heavy apps replaced spinner-only loading with skeleton screens, since skeleton placeholders measurably improve perceived performance versus a blank screen or generic spinner at the same real load time."
+      },
+      {
+        "id": "state-generic-error-vs-empty-vs-loading",
+        "category": "UX",
+        "pieceType": "queen",
+        "severity": "moderate",
+        "description": "A search results screen uses the exact same 'Nothing to show' message whether the search is still loading, returned zero results, or failed to load due to a network error.",
+        "idealResponse": "Implement three explicitly distinct states: a loading skeleton while in flight, an empty state with guidance like 'No results for \"query\" — try different keywords' when the request succeeded with zero results, and an error state with 'Couldn't load results' plus a retry button when the request itself failed.",
+        "whyItMatters": "Collapsing these three fundamentally different situations into one message gives the user no actionable next step, since 'try a different search' is useless advice when the real problem was a failed network request.",
+        "realWorldExample": "This mirrors standard UI state-machine design (loading / success-empty / success-populated / error) used across list and search views, precisely because each state implies a different, specific user action."
+      },
+      {
+        "id": "state-infinite-spinner-no-timeout",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "critical",
+        "description": "A data request hangs indefinitely (dropped connection, backend deadlock, or a request that never resolves) and the UI has no timeout, so the loading spinner spins forever with no path to an error state or retry option.",
+        "idealResponse": "Set an explicit client-side request timeout (e.g., 15-30 seconds depending on the operation) after which the UI transitions to an error state with a retry action, regardless of whether the underlying request eventually resolves on its own.",
+        "whyItMatters": "This is the failure that fully blocks the user's ability to complete their goal: with no timeout, there is no way for the user to ever recover from a hung request except reloading the entire app, if they even think to try that.",
+        "realWorldExample": "This mirrors why HTTP clients and fetch wrappers are near-universally configured with an explicit timeout parameter, since without one a single hung connection can leave a UI in a permanently unresolved loading state."
+      },
+      {
+        "id": "state-retry-button-request-storm",
+        "category": "Engineering",
+        "pieceType": "rook",
+        "severity": "severe",
+        "description": "During a real backend outage, users repeatedly tap a 'Retry' button that fires an immediate new request with each tap, with no debounce or backoff, adding load precisely when the backend is already struggling.",
+        "idealResponse": "Disable the retry button immediately after a tap until the in-flight retry resolves, and apply exponential backoff for automatic retries (and a minimum interval for manual ones) so repeated user-triggered retries don't compound into a request storm during an outage.",
+        "whyItMatters": "Undebounced retry buttons turn a client-side UX affordance into an unintentional amplifier of exactly the outage it's meant to help the user recover from.",
+        "realWorldExample": "This mirrors standard resilience guidance to pair user-facing retry actions with exponential backoff and jitter, the same principle used in server-to-server retry logic, applied here to prevent thundering-herd retry behavior from end users during an incident."
+      },
+      {
+        "id": "state-empty-new-user-vs-zero-results",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A brand-new user who has never created any content and an existing user whose search or filter simply matched nothing both see the identical empty state, even though the two situations call for completely different framing.",
+        "idealResponse": "Treat 'no data exists yet' as an onboarding opportunity with a message and CTA like 'Create your first project' plus a prominent action button, and treat 'filtered/searched to zero results' as guidance to adjust the query, e.g., 'No matches — try clearing filters,' with a clear-filters action instead.",
+        "whyItMatters": "A generic empty state wastes a genuine onboarding moment for new users and gives searching users no path forward, both of which are missed opportunities to move the user toward the core action the screen exists for.",
+        "realWorldExample": "This mirrors standard empty-state design practice of distinguishing 'zero-state' (first use, no data created yet) from 'no-results state' (data exists but the current view excludes it), since the two call for opposite calls to action — create versus adjust."
+      },
+      {
+        "id": "state-stale-cache-vs-hard-error",
+        "category": "Business",
+        "pieceType": "bishop",
+        "severity": "moderate",
+        "description": "A refresh request fails due to a transient network issue, and the app has previously cached data it could show, but instead it discards the cache and shows a hard 'failed to load' error, hiding data the user already successfully saw minutes ago.",
+        "idealResponse": "Adopt a stale-while-revalidate policy: continue displaying the last successfully fetched data with a visible 'Last updated 5 minutes ago — refresh failed, retrying' indicator, rather than blanking the screen because the latest refresh attempt failed.",
+        "whyItMatters": "Discarding known-good cached data on a transient refresh failure actively makes the experience worse than doing nothing, since the user had usable information a moment ago and now has none.",
+        "realWorldExample": "This mirrors the stale-while-revalidate caching pattern (reflected in the HTTP Cache-Control extension of the same name, and in client libraries like SWR/React Query), which serves cached data immediately while a background refresh attempt runs and quietly retries on failure."
+      },
+      {
+        "id": "state-partial-widget-failure-isolation",
+        "category": "UX",
+        "pieceType": "knight",
+        "severity": "severe",
+        "description": "A dashboard page fetches five independent widgets in parallel; when one of the five API calls fails, a naive implementation fails the entire page render, blanking four widgets that loaded successfully along with the one that didn't.",
+        "idealResponse": "Fetch and render each widget independently so a failure in one shows an inline 'Couldn't load this widget — retry' state scoped to just that card, while the other four widgets render normally with their successfully loaded data.",
+        "whyItMatters": "Letting one failed subcomponent take down an entire otherwise-successful page destroys far more value than the single failure actually represents, and is a purely avoidable consequence of how the fetches are wired together, not the failure itself.",
+        "realWorldExample": "This mirrors component-level error boundary patterns (e.g., React error boundaries scoped per widget rather than at the page root), which exist specifically so one failing subtree doesn't unmount or blank unrelated, successfully rendered subtrees."
+      },
+      {
+        "id": "state-arialive-loading-error-announce",
+        "category": "Accessibility",
+        "pieceType": "pawn",
+        "severity": "moderate",
+        "description": "When a loading spinner resolves into either content or an error message, the DOM updates visually but nothing is announced to screen reader users, who have no way to know the state changed unless they happen to re-navigate to that region.",
+        "idealResponse": "Wrap the status region in an aria-live=\"polite\" region (or aria-live=\"assertive\" for errors that block the user's task) so that transitions from loading to loaded or loading to error are announced automatically without requiring the user to move focus.",
+        "whyItMatters": "Without live-region announcements, screen reader users experience the same state transition as sighted users but receive none of the feedback, effectively leaving them uninformed about whether their action succeeded, failed, or is still pending.",
+        "realWorldExample": "This is a direct instance of WCAG 2.1 Success Criterion 4.1.3 (Status Messages), which requires that status updates be programmatically determinable through role or properties like aria-live without requiring a change of user focus."
+      },
+      {
+        "id": "state-skeleton-layout-shift",
+        "category": "UX",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "The skeleton placeholders shown during loading have different dimensions than the actual content that replaces them, causing a visible jump (layout shift) the instant real data loads in.",
+        "idealResponse": "Size skeleton placeholders to closely match the expected dimensions of the real content (image aspect ratios, text line counts, card heights) so the transition from skeleton to loaded content causes minimal to no visual shift.",
+        "whyItMatters": "A jarring layout shift right as content loads is disorienting and can cause misclicks if the user was about to tap something that then moves, undermining the very perceived-performance benefit skeletons are meant to provide.",
+        "realWorldExample": "This mirrors why Cumulative Layout Shift (CLS) is tracked as a Core Web Vital, and why well-implemented skeleton screens explicitly reserve the final content's dimensions rather than using arbitrary placeholder sizes."
+      },
+      {
+        "id": "state-error-message-leaks-internals",
+        "category": "Security",
+        "pieceType": "pawn",
+        "severity": "minor",
+        "description": "When an API call fails, the UI surfaces the raw error response to the user, including a stack trace, internal error code, or a fragment of a SQL error message returned by the backend.",
+        "idealResponse": "Show a generic, user-facing error message ('Something went wrong loading this page — please try again') while logging the detailed internal error (stack trace, code, backend message) to server-side monitoring only, never rendering raw backend error internals in the client UI.",
+        "whyItMatters": "Exposing raw backend errors leaks implementation details (database structure, internal service names, stack traces) that can aid an attacker in reconnaissance, beyond simply looking unpolished to end users.",
+        "realWorldExample": "This mirrors standard secure-error-handling guidance to return generic client-facing error messages while retaining detailed diagnostics only in server-side logs, since verbose client-facing errors are a common source of unintentional information disclosure."
+      }
+    ],
+    "completionCriteria": { "minCoveragePct": 60, "maxUnresolvedCritical": 0 },
+    "xpReward": 110,
+    "unlockConditions": { "requiresScenarioId": null, "minRankXp": 0 }
+  }
+]
